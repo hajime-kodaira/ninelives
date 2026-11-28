@@ -1,9 +1,7 @@
 package main
 
-// Backoff state kept between runs. launchd fires us on a fixed interval and
-// cannot be told to wait, so a 429 has to be remembered on disk: the next few
-// runs skip the request entirely instead of hammering an endpoint that has
-// already said no.
+// State kept between runs. launchd fires us on a fixed interval and cannot be
+// told to wait, so the reason to skip requests has to be remembered on disk.
 
 import (
 	"encoding/json"
@@ -18,6 +16,10 @@ type state struct {
 	BackoffUntil time.Time `json:"backoffUntil,omitempty"`
 	// Strikes counts consecutive 429s, for status output only.
 	Strikes int `json:"strikes,omitempty"`
+	// ClaudeAuthExpiresAt is the expiresAt of credentials found expired or
+	// rejected by the server. A zero expiry only suppresses repeated notices:
+	// credentials without expiry metadata can be replaced between runs too.
+	ClaudeAuthExpiresAt *int64 `json:"claudeAuthExpiresAt,omitempty"`
 	// Seen records the allowance windows the API has reported, so a newly
 	// appearing one can be announced once instead of every single run.
 	Seen []string `json:"seen,omitempty"`
@@ -34,6 +36,10 @@ type state struct {
 func (s *state) clearBackoff() {
 	s.BackoffUntil = time.Time{}
 	s.Strikes = 0
+}
+
+func (s state) notedClaudeAuth(expiry int64) bool {
+	return s.ClaudeAuthExpiresAt != nil && *s.ClaudeAuthExpiresAt == expiry
 }
 
 // noteWindows records the current window names and returns the ones that were

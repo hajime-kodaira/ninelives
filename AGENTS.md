@@ -24,7 +24,7 @@ ninelives は Claude と Codex の残り使用率を RunCat Neo のカードに�
 
 ## 実測値（変わったら日付付きで更新）
 
-- Claude usage: 5 分あたり 5 リクエスト。6 本目で 429 と `Retry-After: 300`。成功応答にレート制限ヘッダは付かない。既定 120 秒は Claude Code 自身の `/usage` と枠を分け合うため。
+- Claude usage: 2026-08-31 の実測では 5 分あたり 5 リクエスト。6 本目で 429 と `Retry-After: 300`。成功応答にレート制限ヘッダは付かなかった。2026-11-28 に確認した 2026-08-31 以降のログでは、429 の 125 件すべてが `Retry-After: 3600` 相当。401 の繰り返しが影響したか、制限が変わったかは未確認。既定 120 秒は Claude Code 自身の `/usage` と枠を分け合うため。
 - Codex: `wham/usage` と `wham/rate-limit-reset-credits` の 2 GET/回。レート制限は未計測。Resets は専用エンドポイントの `available_count` を使う。`wham/usage` 側の値は Codex アプリの表示と食い違った（2026-09 時点で 3 対 1）。
 - Go 1.22 のツールチェーンは LC_UUID 無しの Mach-O を作り、現行の macOS が起動を拒む。CI とリリースは `stable` を使い、go.mod の 1.22 は言語バージョンの下限として残す。
 

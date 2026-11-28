@@ -122,7 +122,7 @@ go run . install
 
 `install` がやることは3つです。
 
-1. 一度フェッチして `~/.config/runcat-neo-metrics/claude.json` を生成する（トークンが無ければ**ここで失敗する**ので、壊れた設定が登録されることはありません）
+1. 一度更新を試みて `~/.config/runcat-neo-metrics/claude.json` を生成する（トークンが無ければここで失敗します。期限切れやバックオフで更新待ちの場合は、待機が明けたあとの実行で生成します）
 2. `~/Library/LaunchAgents/io.local.ninelives.plist` を書く
 3. `launchctl bootstrap` で読み込む（再実行時は先に `bootout` するので何度でも上書きできます）
 
@@ -175,8 +175,8 @@ ninelives version
 | `-title` | `Claude` / `Codex` | カードのタイトル |
 | `-symbol` | `staroflife` / `bolt` | カードの SF Symbol 名 |
 | `-timeout` | `15s` | HTTP タイムアウト |
-| `-raw` | false | API の生レスポンスを表示して終了。ヘッダは標準エラーに出ます（`run` のみ） |
-| `-stdout` | false | ファイルに書かず標準出力へ（`run` のみ） |
+| `-raw` | false | 実行をまたぐ待機やローカルの期限を確認せず API を呼び、生レスポンスを表示して終了。ヘッダは標準エラーに出ます（`run` のみ） |
+| `-stdout` | false | カードを標準出力へ。Claude が更新待ちの場合は出力せず終了（`run` のみ） |
 | `-bin` | | バイナリをここにコピーしてそれを登録する（`install` のみ） |
 | `-interval` | `120` | 更新間隔（秒）。下限 60（`install` のみ） |
 | `-dry-run` | false | 登録せず plist を表示して終了（`install` のみ） |
@@ -207,7 +207,7 @@ ninelives version
 | `usage.go` | Claude の認証トークンの取得と usage エンドポイント |
 | `codex.go` | Codex の認証トークンの取得と wham エンドポイント（usage / reset credits） |
 | `card.go` | RunCat Neo のカード生成と整形 |
-| `state.go` | 429 を食らった時刻の記録（実行をまたぐバックオフ） |
+| `state.go` | 実行をまたぐ 429 のバックオフ、Claude の認証待ち、通知済みの状態 |
 | `install.go` | launchd エージェントの登録・解除・状態表示 |
 
 ## 注意点
@@ -235,15 +235,15 @@ $ ninelives -stdout -extra -credits
 メニューバーの数字は常にプラン本体の枠だけを見ます。認識していない枠が 0% だからといって、バーが満タンに見えることはありません。
 
 <a id="レート制限"></a>
-**レート制限は 5分あたり 5リクエストです。** 実測しました。5本目までは通り、6本目で 429 と `Retry-After: 300` が返ります。成功応答には `anthropic-ratelimit-*` の類が一切付かないので、429 の `Retry-After` だけが手がかりです。
+2026-08-31 の実測では、5 分間の 6 リクエスト目で 429 と `Retry-After: 300` が返りました。2026-11-28 に確認したログでは、過去の 429 全 125 件で待機時間は 1 時間でした。待機時間は応答の `Retry-After` に従います。
 
-つまり **60秒間隔がちょうど予算を使い切る**計算になります。既定を 120 秒にしてあるのは、Claude Code の `/usage` も同じ枠を消費するため半分ほど空けておくためです。60 秒未満は `-interval` が受け付けません。
+初回の実測では、60 秒間隔で枠を使い切る計算になります。既定の 120 秒は、同じ枠を使う Claude Code の `/usage` に余裕を残すためです。60 秒未満は `-interval` が受け付けません。
 
 **429 を受けたら次回以降の実行をスキップします。** launchd の `StartInterval` は固定で「待て」と伝えられないので、`Retry-After` を `~/.config/runcat-neo-metrics/.ninelives-state.json` に記録し、その時刻まではリクエストを投げずに即終了します（終了コード 0）。枠が空けば自動的に再開し、記録は消えます。現在の状態は `ninelives status` の `backoff` 行で分かります。Codex 側は同じディレクトリの `.ninelives-codex-state.json` に別々に記録するので、片方の 429 がもう片方のカードを止めることはありません。
 
-**失敗しても JSON を上書きしません。** RunCat 側は最後に成功した値を保持したまま「◯分前」だけが古くなるので、止まっていることが見て分かります。エラーは `~/Library/Logs/ninelives.log` に残ります。
+**失敗しても JSON を上書きしません。** RunCat 側は最後に成功した値を保持したまま「◯分前」だけが古くなるので、止まっていることが見て分かります。エラーや通知は時刻付きで `~/Library/Logs/ninelives.log` に残ります。
 
-**401 が続くとき**は Claude Code のトークンが失効しています。更新は Claude Code 自身がやるので、`claude` を一度起動すれば直ります。
+**Claude のトークンが期限切れ、または 401 で拒否された場合**は、`claude` を一度起動して更新してください。期限を取得できる認証情報では、案内を一度だけ出し、期限が変わるまで問い合わせを休止します。更新を検知した次の実行で再開します。429 の待機中は、サーバーが指定した時刻を過ぎてから再開します。環境変数など期限が分からないトークンは毎回確認し、同じ 401 の案内を繰り返さないようにします。
 
 **Keychain について。** launchd エージェントから `security find-generic-password` でトークンを読むため、ログインキーチェーンがアンロックされている必要があります（通常のログインセッションなら自動的にアンロックされています）。初回にアクセス許可のダイアログが出た場合は許可してください。
 

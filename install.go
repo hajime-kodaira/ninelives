@@ -19,12 +19,10 @@ import (
 )
 
 const (
-	// Measured against the live endpoint: 5 requests succeed inside a 5 minute
-	// window and the 6th returns 429 with Retry-After: 300. So one request per
-	// 60s is exactly the whole budget, and anything faster is guaranteed to be
-	// throttled. Clock drift can still push a 6th request into a window at the
-	// floor, which is why 120s — roughly half the budget — is the default: it
-	// leaves room for Claude Code's own /usage, which shares the same limit.
+	// The 2026-08-31 measurement allowed 5 requests in 5 minutes. The 6th
+	// returned 429 with Retry-After: 300. At the 60s floor this uses the whole
+	// measured budget, so default to 120s to leave room for Claude Code's own
+	// /usage, which shares the same limit.
 	minInterval     = 60
 	defaultInterval = 120
 )
@@ -61,7 +59,7 @@ func validateInterval(n int, provider string) error {
 	if provider == "codex" {
 		return fmt.Errorf("-interval %d is below the %ds floor", n, minInterval)
 	}
-	return fmt.Errorf("-interval %d is below the %ds floor: the endpoint allows 5 requests per 5 minutes, so anything faster is throttled outright", n, minInterval)
+	return fmt.Errorf("-interval %d is below the %ds floor: Claude's measured budget is 5 requests per 5 minutes", n, minInterval)
 }
 
 // intervalNote warns when the agent would eat most of the shared budget. The

@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,6 +19,7 @@ func TestRetryAfter(t *testing.T) {
 		want   time.Duration
 	}{
 		{"300", 300 * time.Second},
+		{"3600", time.Hour},
 		{" 42 ", 42 * time.Second},
 		{"", defaultRetryAfter},
 		{"tomorrow", defaultRetryAfter},
@@ -68,17 +74,126 @@ func TestCorruptStateIsIgnored(t *testing.T) {
 	}
 }
 
-// While backed off, writeMetrics must return without touching the network or
-// the metrics file. The unreachable timeout proves no request was attempted.
+// A normal run during backoff must keep the last good metrics and stay quiet.
 func TestWriteMetricsSkipsWhileBackedOff(t *testing.T) {
 	o := options{provider: "claude", out: filepath.Join(t.TempDir(), "claude.json"), timeout: time.Nanosecond}
 	saveState(o, state{BackoffUntil: time.Now().Add(time.Hour), Strikes: 1})
+	if err := os.WriteFile(o.out, []byte("last good card"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := writeMetrics(o); err != nil {
 		t.Fatalf("a backed-off run should succeed quietly, got %v", err)
 	}
-	if _, err := os.Stat(o.out); !os.IsNotExist(err) {
-		t.Error("a backed-off run must not write the metrics file")
+	if got, err := os.ReadFile(o.out); err != nil || string(got) != "last good card" {
+		t.Fatalf("metrics after backoff = %q, %v", got, err)
+	}
+}
+
+type usageTransport func(*http.Request) (*http.Response, error)
+
+func (f usageTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+// Expired and rejected Claude credentials must stay paused across runs. A
+// refresh is signaled by the expiry timestamp even if the token text is identical.
+func TestClaudeAuthPause(t *testing.T) {
+	o := options{provider: "claude", out: filepath.Join(t.TempDir(), "claude.json")}
+	now := time.Now()
+	saveState(o, state{BackoffUntil: now.Add(-time.Minute), Strikes: 5})
+
+	var logs bytes.Buffer
+	oldLog := diagnostics.Writer()
+	diagnostics.SetOutput(&logs)
+	t.Cleanup(func() { diagnostics.SetOutput(oldLog) })
+
+	var requests int
+	status := http.StatusUnauthorized
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = usageTransport(func(*http.Request) (*http.Response, error) {
+		requests++
+		return &http.Response{
+			StatusCode: status,
+			Body:       io.NopCloser(strings.NewReader(`{"five_hour":{"utilization":35}}`)),
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+
+	encode := func(expiry time.Time) ([]byte, error) {
+		auth, err := tokenFromBlob(fmt.Appendf(nil, `{"claudeAiOauth":{"accessToken":"test-token","expiresAt":%d}}`, expiry.UnixMilli()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encodeClaudeCard(o, loadState(o), auth, "test credentials")
+	}
+	expired := now.Add(-time.Minute)
+	for range 2 {
+		if got, err := encode(expired); got != nil || err != nil {
+			t.Fatalf("expired credentials returned card %s and error %v", got, err)
+		}
+	}
+	if requests != 0 || strings.Count(logs.String(), "start `claude` once") != 1 || strings.Contains(logs.String(), "test-token") {
+		t.Fatalf("expired credentials made %d requests and logged %q", requests, logs.String())
+	}
+
+	rejected := now.Add(time.Hour)
+	if got, err := encode(rejected); got != nil || !errors.Is(err, errClaudeUnauthorized) {
+		t.Fatalf("401 returned card %s and error %v", got, err)
+	}
+	st := loadState(o)
+	if st.Strikes != 0 || !st.BackoffUntil.IsZero() || !st.notedClaudeAuth(rejected.UnixMilli()) {
+		t.Fatalf("state after 401 = %+v", st)
+	}
+	if got, err := encode(rejected); got != nil || err != nil || requests != 1 {
+		t.Fatalf("cached 401 returned card %s and error %v after %d requests", got, err, requests)
+	}
+
+	status = http.StatusOK
+	if got, err := encode(now.Add(2 * time.Hour)); len(got) == 0 || err != nil || requests != 2 {
+		t.Fatalf("refreshed credentials returned card %s and error %v after %d requests", got, err, requests)
+	}
+	if loadState(o).ClaudeAuthExpiresAt != nil {
+		t.Error("successful refresh should clear the auth pause")
+	}
+}
+
+// An environment token has no expiry to compare. A replacement must recover
+// on the very next run, while repeated 401s should leave the last good card.
+func TestClaudeAuthWithoutExpiryCanRecover(t *testing.T) {
+	o := options{provider: "claude", out: filepath.Join(t.TempDir(), "claude.json")}
+	if err := os.WriteFile(o.out, []byte("last good card"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "rejected-token")
+	oldTransport := http.DefaultTransport
+	http.DefaultTransport = usageTransport(func(req *http.Request) (*http.Response, error) {
+		status := http.StatusUnauthorized
+		if req.Header.Get("Authorization") == "Bearer renewed-token" {
+			status = http.StatusOK
+		}
+		return &http.Response{
+			StatusCode: status,
+			Body:       io.NopCloser(strings.NewReader(`{"five_hour":{"utilization":35}}`)),
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
+
+	if err := writeMetrics(o); !errors.Is(err, errClaudeUnauthorized) {
+		t.Fatalf("first 401 = %v", err)
+	}
+	if err := writeMetrics(o); err != nil {
+		t.Fatalf("repeated 401 = %v", err)
+	}
+	if got, err := os.ReadFile(o.out); err != nil || string(got) != "last good card" {
+		t.Fatalf("metrics after 401 = %q, %v", got, err)
+	}
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "renewed-token")
+	if err := writeMetrics(o); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(o.out); err != nil || !bytes.Contains(got, []byte(`"metricsBarValue": "65%"`)) {
+		t.Fatalf("metrics after refresh = %q, %v", got, err)
 	}
 }
 

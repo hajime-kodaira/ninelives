@@ -229,6 +229,8 @@ func modelName(l limit) string {
 
 // --- fetching ----------------------------------------------------------
 
+var errClaudeUnauthorized = errors.New("401 from the usage endpoint: the OAuth token was rejected; start `claude` once to let it refresh")
+
 func fetchUsage(token string, timeout time.Duration) ([]byte, http.Header, error) {
 	req, err := http.NewRequest(http.MethodGet, usageURL, nil)
 	if err != nil {
@@ -245,17 +247,17 @@ func fetchUsage(token string, timeout time.Duration) ([]byte, http.Header, error
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return nil, resp.Header, errClaudeUnauthorized
+	case http.StatusTooManyRequests:
+		return nil, resp.Header, &rateLimitError{RetryAfter: retryAfter(resp.Header)}
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, resp.Header, err
 	}
-
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized:
-		return nil, resp.Header, errors.New("401 from the usage endpoint: the OAuth token expired; start `claude` once to let it refresh")
-	case resp.StatusCode == http.StatusTooManyRequests:
-		return nil, resp.Header, &rateLimitError{RetryAfter: retryAfter(resp.Header)}
-	case resp.StatusCode != http.StatusOK:
+	if resp.StatusCode != http.StatusOK {
 		return nil, resp.Header, fmt.Errorf("usage endpoint returned %s: %s", resp.Status, snippet(body))
 	}
 	return body, resp.Header, nil
@@ -296,19 +298,17 @@ func responseHeaders(h http.Header) []string {
 
 // --- credentials -------------------------------------------------------
 
-type credentials struct {
-	ClaudeAiOauth struct {
-		AccessToken string `json:"accessToken"`
-		ExpiresAt   int64  `json:"expiresAt"`
-	} `json:"claudeAiOauth"`
+type claudeOAuth struct {
+	AccessToken string `json:"accessToken"`
+	ExpiresAt   int64  `json:"expiresAt"` // Unix milliseconds, zero if omitted.
 }
 
-// findToken returns the OAuth access token and a short description of where it
-// came from, for error messages.
-func findToken() (token, source string, err error) {
+// findToken keeps the expiry alongside the token so a Claude Code refresh can
+// be detected between runs without recording the token itself.
+func findToken() (auth claudeOAuth, source string, err error) {
 	for _, name := range []string{"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"} {
 		if v := os.Getenv(name); v != "" {
-			return v, "$" + name, nil
+			return claudeOAuth{AccessToken: v}, "$" + name, nil
 		}
 	}
 	if runtime.GOOS == "darwin" {
@@ -321,11 +321,11 @@ func findToken() (token, source string, err error) {
 	path := filepath.Join(homeDir(), ".claude", ".credentials.json")
 	blob, ferr := os.ReadFile(path)
 	if ferr != nil {
-		return "", "", fmt.Errorf("no Claude Code credentials found (checked $CLAUDE_CODE_OAUTH_TOKEN, the macOS Keychain item %q and %s)", keychainSvc, path)
+		return claudeOAuth{}, "", fmt.Errorf("no Claude Code credentials found (checked $CLAUDE_CODE_OAUTH_TOKEN, the macOS Keychain item %q and %s)", keychainSvc, path)
 	}
 	tok, err := tokenFromBlob(blob)
 	if err != nil {
-		return "", "", fmt.Errorf("reading %s: %w", path, err)
+		return claudeOAuth{}, "", fmt.Errorf("reading %s: %w", path, err)
 	}
 	return tok, path, nil
 }
@@ -334,13 +334,15 @@ func keychainBlob() ([]byte, error) {
 	return exec.Command("security", "find-generic-password", "-s", keychainSvc, "-w").Output()
 }
 
-func tokenFromBlob(blob []byte) (string, error) {
-	var c credentials
+func tokenFromBlob(blob []byte) (claudeOAuth, error) {
+	var c struct {
+		ClaudeAIOAuth claudeOAuth `json:"claudeAiOauth"`
+	}
 	if err := json.Unmarshal(blob, &c); err != nil {
-		return "", fmt.Errorf("credentials were not the expected JSON: %w", err)
+		return claudeOAuth{}, fmt.Errorf("credentials were not the expected JSON: %w", err)
 	}
-	if c.ClaudeAiOauth.AccessToken == "" {
-		return "", errors.New("credentials had no claudeAiOauth.accessToken")
+	if c.ClaudeAIOAuth.AccessToken == "" {
+		return claudeOAuth{}, errors.New("credentials had no claudeAiOauth.accessToken")
 	}
-	return c.ClaudeAiOauth.AccessToken, nil
+	return c.ClaudeAIOAuth, nil
 }
