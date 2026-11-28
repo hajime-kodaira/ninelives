@@ -101,11 +101,16 @@ func installAgent(o options, extraArgs []string) error {
 		}
 	}
 
-	// Fetch once before registering anything, so a missing token fails here
-	// rather than silently in a background job.
-	fmt.Printf("==> writing %s\n", o.out)
-	if err := writeMetrics(o); err != nil {
+	// Try the first refresh before registering the agent so a missing token
+	// is reported here. A recorded wait can finish on a scheduled run.
+	skipped, err := writeMetrics(o)
+	if err != nil {
 		return err
+	}
+	if skipped != nil {
+		fmt.Printf("==> skipped the initial refresh of %s: %s\n", o.out, skipped.reason)
+	} else {
+		fmt.Printf("==> wrote %s\n", o.out)
 	}
 
 	args := agentCommand(o, bin, extraArgs)
@@ -134,14 +139,15 @@ func installAgent(o options, extraArgs []string) error {
 	}
 
 	fmt.Printf(`
-Done. %s now refreshes every %d seconds.
+Done. The agent checks for updates every %d seconds.
 
-Register the file in RunCat Neo:
+Once the metrics file exists, register it in RunCat Neo:
   Settings > Metrics > Custom Metrics > +
-  ~/.config is hidden, so press Cmd+Shift+G and paste the path above.
+  ~/.config is hidden, so press Cmd+Shift+G and paste this path:
+  %s
 
 Errors from the scheduled runs land in %s
-`, o.out, o.interval, logPath(o))
+`, o.interval, o.out, logPath(o))
 	return nil
 }
 
@@ -338,7 +344,10 @@ func showStatus(o options) error {
 	reportBinaries(st, o)
 	fmt.Printf("log      %s\n", exists(logPath(o)))
 	fmt.Printf("metrics  %s\n", o.out)
-	fmt.Printf("backoff  %s\n", loadState(o).describe(time.Now()))
+	fmt.Printf("backoff  %s\n", st.describe(time.Now()))
+	if o.provider == "claude" && st.ClaudeAuthExpiresAt != nil && *st.ClaudeAuthExpiresAt > 0 {
+		fmt.Printf("auth     %s\n", claudeAuthWait)
+	}
 
 	data, err := os.ReadFile(o.out)
 	if err != nil {

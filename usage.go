@@ -272,8 +272,8 @@ func (e *rateLimitError) Error() string {
 	return fmt.Sprintf("429 from the usage endpoint: the window resets in %s", e.RetryAfter)
 }
 
-// defaultRetryAfter is used when a 429 arrives without the header. The observed
-// window is 5 minutes, so waiting that long is the safe assumption.
+// The fallback uses the five-minute window measured on 2026-08-31. The one-hour
+// waits reported on 2026-11-28 came from Retry-After, which takes precedence.
 const defaultRetryAfter = 5 * time.Minute
 
 func retryAfter(h http.Header) time.Duration {

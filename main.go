@@ -235,15 +235,11 @@ func runOnce(o options) error {
 	if o.raw {
 		return printRaw(o)
 	}
-	if o.stdout {
-		enc, err := encodeCard(o)
-		if err != nil || enc == nil {
-			return err
-		}
-		_, err = os.Stdout.Write(enc)
-		return err
+	skipped, err := writeMetrics(o)
+	if skipped != nil && (o.stdout || skipped.announce) {
+		diagnostics.Print(skipped.reason)
 	}
-	return writeMetrics(o)
+	return err
 }
 
 // printRaw dumps the provider's usage endpoints to stdout, headers to stderr,
@@ -287,45 +283,57 @@ func printRaw(o options) error {
 	return err
 }
 
-// writeMetrics is the whole point of the tool: fetch, format, replace the file.
-// On failure it deliberately leaves the existing file untouched, so RunCat keeps
-// showing the last good numbers with a stale "N minutes ago" instead of
-// silently zeroing the bars.
-func writeMetrics(o options) error {
-	enc, err := encodeCard(o)
-	if err != nil || enc == nil {
-		return err
-	}
-	return writeAtomic(o.out, enc)
+// refreshSkip lets interactive commands explain a skip while the scheduled
+// runs log only newly detected auth problems.
+type refreshSkip struct {
+	reason   string
+	announce bool
 }
 
-// encodeCard returns a nil card when this run must skip the refresh.
-func encodeCard(o options) ([]byte, error) {
+// writeMetrics preserves the last good card when the refresh fails or skips.
+func writeMetrics(o options) (*refreshSkip, error) {
+	enc, skipped, err := encodeCard(o)
+	if err != nil || skipped != nil {
+		return skipped, err
+	}
+	if o.stdout {
+		_, err := os.Stdout.Write(enc)
+		return nil, err
+	}
+	return nil, writeAtomic(o.out, enc)
+}
+
+func encodeCard(o options) ([]byte, *refreshSkip, error) {
 	st := loadState(o)
 	// Keep Codex's explicit -stdout probe available during a backoff.
-	if _, waiting := st.waiting(time.Now()); waiting && (!o.stdout || o.provider != "codex") {
-		return nil, nil
+	if d, waiting := st.waiting(time.Now()); waiting && (!o.stdout || o.provider != "codex") {
+		return nil, &refreshSkip{reason: fmt.Sprintf("rate limited, skipping for another %s", d)}, nil
 	}
 	if o.provider == "codex" {
-		return encodeCodexCard(o)
+		enc, err := encodeCodexCard(o)
+		return enc, nil, err
 	}
 	auth, src, err := findToken()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return encodeClaudeCard(o, st, auth, src)
 }
 
-func encodeClaudeCard(o options, st state, auth claudeOAuth, src string) ([]byte, error) {
+const claudeAuthWait = "waiting for the OAuth token to refresh; start `claude` once"
+
+func encodeClaudeCard(o options, st state, auth claudeOAuth, src string) ([]byte, *refreshSkip, error) {
 	if auth.ExpiresAt > 0 {
 		if st.notedClaudeAuth(auth.ExpiresAt) {
-			return nil, nil
+			return nil, &refreshSkip{reason: claudeAuthWait}, nil
 		}
 		if auth.ExpiresAt <= time.Now().UnixMilli() {
 			st.ClaudeAuthExpiresAt = &auth.ExpiresAt
 			saveState(o, st)
-			diagnostics.Printf("the OAuth token expired; start `claude` once to let it refresh (token from %s)", src)
-			return nil, nil
+			return nil, &refreshSkip{
+				reason:   fmt.Sprintf("the OAuth token expired; start `claude` once to let it refresh (token from %s)", src),
+				announce: true,
+			}, nil
 		}
 	}
 
@@ -348,26 +356,27 @@ func encodeClaudeCard(o options, st state, auth claudeOAuth, src string) ([]byte
 	}
 	saveState(o, st)
 	if err != nil {
+		err = fmt.Errorf("%w (token from %s)", err, src)
 		// With no expiry metadata we still probe, so a replacement token
 		// can work on the next run without logging the same rejection again.
 		if unauthorized && alreadyNoted {
-			return nil, nil
+			return nil, &refreshSkip{reason: err.Error()}, nil
 		}
-		return nil, fmt.Errorf("%w (token from %s)", err, src)
+		return nil, nil, err
 	}
 	var u usage
 	if err := json.Unmarshal(body, &u); err != nil {
-		return nil, fmt.Errorf("parsing usage response: %w", err)
+		return nil, nil, fmt.Errorf("parsing usage response: %w", err)
 	}
 	if len(u.rows()) == 0 {
-		return nil, errors.New("usage response carried no limit windows (run with -raw to inspect)")
+		return nil, nil, errors.New("usage response carried no limit windows (run with -raw to inspect)")
 	}
 	noteNewWindows(o, u)
 	enc, err := json.MarshalIndent(buildCard(u, o, time.Now()), "", "  ")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return append(enc, '\n'), nil
+	return append(enc, '\n'), nil, nil
 }
 
 // encodeCodexCard fetches both codex endpoints and encodes the card. The
