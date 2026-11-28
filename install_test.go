@@ -90,8 +90,7 @@ func TestAgentArgsOnlyCarriesExplicitFlags(t *testing.T) {
 	}
 }
 
-// The floor is not a style preference: 5 requests per 5 minutes is measured, so
-// below 60s every run past the fifth is throttled.
+// Keep the 60s floor derived from Claude's measured budget, for both providers.
 func TestValidateInterval(t *testing.T) {
 	for _, n := range []int{59, 30, 1, 0, -5} {
 		for _, prov := range []string{"claude", "codex"} {

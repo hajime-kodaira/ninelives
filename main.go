@@ -28,12 +28,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"time"
 )
+
+var diagnostics = log.New(os.Stderr, "ninelives: ", log.LstdFlags)
 
 // version is stamped by the release build with -ldflags "-X main.version=...".
 // A plain `go install module@vX` leaves it alone, so fall back to the module
@@ -158,7 +161,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err := dispatch(sub, o, fs); err != nil {
-		fmt.Fprintln(os.Stderr, "ninelives: "+err.Error())
+		diagnostics.Print(err)
 		os.Exit(1)
 	}
 }
@@ -232,15 +235,11 @@ func runOnce(o options) error {
 	if o.raw {
 		return printRaw(o)
 	}
-	if o.stdout {
-		enc, err := encodeCard(o)
-		if err != nil {
-			return err
-		}
-		_, err = os.Stdout.Write(enc)
-		return err
+	skipped, err := writeMetrics(o)
+	if skipped != nil && (o.stdout || skipped.announce) {
+		diagnostics.Print(skipped.reason)
 	}
-	return writeMetrics(o)
+	return err
 }
 
 // printRaw dumps the provider's usage endpoints to stdout, headers to stderr,
@@ -269,11 +268,11 @@ func printRaw(o options) error {
 		}
 		return nil
 	}
-	token, src, err := findToken()
+	auth, src, err := findToken()
 	if err != nil {
 		return err
 	}
-	body, hdr, err := fetchUsage(token, o.timeout)
+	body, hdr, err := fetchUsage(auth.AccessToken, o.timeout)
 	for _, h := range responseHeaders(hdr) {
 		fmt.Fprintln(os.Stderr, h)
 	}
@@ -284,65 +283,100 @@ func printRaw(o options) error {
 	return err
 }
 
-// writeMetrics is the whole point of the tool: fetch, format, replace the file.
-// On failure it deliberately leaves the existing file untouched, so RunCat keeps
-// showing the last good numbers with a stale "N minutes ago" instead of
-// silently zeroing the bars.
-func writeMetrics(o options) error {
-	// A recorded 429 means the server already told us when to come back. Skip
-	// the request rather than spending one of the window's few slots, and exit
-	// successfully so the log does not fill with the same complaint.
-	if d, ok := loadState(o).waiting(time.Now()); ok {
-		fmt.Fprintf(os.Stderr, "ninelives: rate limited, skipping for another %s\n", d)
-		return nil
-	}
-	enc, err := encodeCard(o)
-	if err != nil {
-		return err
-	}
-	return writeAtomic(o.out, enc)
+// refreshSkip lets interactive commands explain a skip while the scheduled
+// runs log only newly detected auth problems.
+type refreshSkip struct {
+	reason   string
+	announce bool
 }
 
-// encodeCard fetches and encodes the card for the provider in the options.
-func encodeCard(o options) ([]byte, error) {
-	if o.provider == "codex" {
-		return encodeCodexCard(o)
+// writeMetrics preserves the last good card when the refresh fails or skips.
+func writeMetrics(o options) (*refreshSkip, error) {
+	enc, skipped, err := encodeCard(o)
+	if err != nil || skipped != nil {
+		return skipped, err
 	}
-	return encodeClaudeCard(o)
-}
-
-func encodeClaudeCard(o options) ([]byte, error) {
-	token, src, err := findToken()
-	if err != nil {
+	if o.stdout {
+		_, err := os.Stdout.Write(enc)
 		return nil, err
 	}
-	body, _, err := fetchUsage(token, o.timeout)
-	if err != nil {
-		var rl *rateLimitError
-		if errors.As(err, &rl) {
-			st := loadState(o)
-			st.Strikes++
-			st.BackoffUntil = time.Now().Add(rl.RetryAfter)
-			saveState(o, st)
-		}
-		return nil, fmt.Errorf("%w (token from %s)", err, src)
-	}
+	return nil, writeAtomic(o.out, enc)
+}
+
+func encodeCard(o options) ([]byte, *refreshSkip, error) {
 	st := loadState(o)
-	st.clearBackoff()
+	// Keep Codex's explicit -stdout probe available during a backoff.
+	if d, waiting := st.waiting(time.Now()); waiting && (!o.stdout || o.provider != "codex") {
+		return nil, &refreshSkip{reason: fmt.Sprintf("rate limited, skipping for another %s", d)}, nil
+	}
+	if o.provider == "codex" {
+		enc, err := encodeCodexCard(o)
+		return enc, nil, err
+	}
+	auth, src, err := findToken()
+	if err != nil {
+		return nil, nil, err
+	}
+	return encodeClaudeCard(o, st, auth, src)
+}
+
+const claudeAuthWait = "waiting for the OAuth token to refresh; start `claude` once"
+
+func encodeClaudeCard(o options, st state, auth claudeOAuth, src string) ([]byte, *refreshSkip, error) {
+	if auth.ExpiresAt > 0 {
+		if st.notedClaudeAuth(auth.ExpiresAt) {
+			return nil, &refreshSkip{reason: claudeAuthWait}, nil
+		}
+		if auth.ExpiresAt <= time.Now().UnixMilli() {
+			st.ClaudeAuthExpiresAt = &auth.ExpiresAt
+			saveState(o, st)
+			return nil, &refreshSkip{
+				reason:   fmt.Sprintf("the OAuth token expired; start `claude` once to let it refresh (token from %s)", src),
+				announce: true,
+			}, nil
+		}
+	}
+
+	body, _, err := fetchUsage(auth.AccessToken, o.timeout)
+	st = loadState(o)
+	var rl *rateLimitError
+	if errors.As(err, &rl) {
+		st.Strikes++
+		st.BackoffUntil = time.Now().Add(rl.RetryAfter)
+	} else {
+		st.clearBackoff()
+	}
+	unauthorized := errors.Is(err, errClaudeUnauthorized)
+	alreadyNoted := st.notedClaudeAuth(auth.ExpiresAt)
+	switch {
+	case unauthorized:
+		st.ClaudeAuthExpiresAt = &auth.ExpiresAt
+	case err == nil || !alreadyNoted:
+		st.ClaudeAuthExpiresAt = nil
+	}
 	saveState(o, st)
+	if err != nil {
+		err = fmt.Errorf("%w (token from %s)", err, src)
+		// With no expiry metadata we still probe, so a replacement token
+		// can work on the next run without logging the same rejection again.
+		if unauthorized && alreadyNoted {
+			return nil, &refreshSkip{reason: err.Error()}, nil
+		}
+		return nil, nil, err
+	}
 	var u usage
 	if err := json.Unmarshal(body, &u); err != nil {
-		return nil, fmt.Errorf("parsing usage response: %w", err)
+		return nil, nil, fmt.Errorf("parsing usage response: %w", err)
 	}
 	if len(u.rows()) == 0 {
-		return nil, errors.New("usage response carried no limit windows (run with -raw to inspect)")
+		return nil, nil, errors.New("usage response carried no limit windows (run with -raw to inspect)")
 	}
 	noteNewWindows(o, u)
 	enc, err := json.MarshalIndent(buildCard(u, o, time.Now()), "", "  ")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return append(enc, '\n'), nil
+	return append(enc, '\n'), nil, nil
 }
 
 // encodeCodexCard fetches both codex endpoints and encodes the card. The
@@ -389,7 +423,7 @@ func encodeCodexCard(o options) ([]byte, error) {
 		// credits answers the same 404 forever, and one line per run would
 		// bury the log.
 		if note := rerr.Error(); st.ResetCreditsNote != note {
-			fmt.Fprintf(os.Stderr, "ninelives: dropping the Resets row: %v\n", rerr)
+			diagnostics.Printf("dropping the Resets row: %v", rerr)
 			st.ResetCreditsNote = note
 		}
 	} else {
@@ -414,7 +448,7 @@ func noteNewWindows(o options, u usage) {
 	}
 	st := loadState(o)
 	if added := st.noteWindows(names); len(added) > 0 && !o.extra {
-		fmt.Fprintf(os.Stderr, "ninelives: the API reported an allowance this card does not show: %s (add -extra)\n",
+		diagnostics.Printf("the API reported an allowance this card does not show: %s (add -extra)",
 			strings.Join(added, ", "))
 	}
 	saveState(o, st)

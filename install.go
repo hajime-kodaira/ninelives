@@ -19,12 +19,10 @@ import (
 )
 
 const (
-	// Measured against the live endpoint: 5 requests succeed inside a 5 minute
-	// window and the 6th returns 429 with Retry-After: 300. So one request per
-	// 60s is exactly the whole budget, and anything faster is guaranteed to be
-	// throttled. Clock drift can still push a 6th request into a window at the
-	// floor, which is why 120s — roughly half the budget — is the default: it
-	// leaves room for Claude Code's own /usage, which shares the same limit.
+	// The 2026-08-31 measurement allowed 5 requests in 5 minutes. The 6th
+	// returned 429 with Retry-After: 300. At the 60s floor this uses the whole
+	// measured budget, so default to 120s to leave room for Claude Code's own
+	// /usage, which shares the same limit.
 	minInterval     = 60
 	defaultInterval = 120
 )
@@ -61,7 +59,7 @@ func validateInterval(n int, provider string) error {
 	if provider == "codex" {
 		return fmt.Errorf("-interval %d is below the %ds floor", n, minInterval)
 	}
-	return fmt.Errorf("-interval %d is below the %ds floor: the endpoint allows 5 requests per 5 minutes, so anything faster is throttled outright", n, minInterval)
+	return fmt.Errorf("-interval %d is below the %ds floor: Claude's measured budget is 5 requests per 5 minutes", n, minInterval)
 }
 
 // intervalNote warns when the agent would eat most of the shared budget. The
@@ -103,11 +101,16 @@ func installAgent(o options, extraArgs []string) error {
 		}
 	}
 
-	// Fetch once before registering anything, so a missing token fails here
-	// rather than silently in a background job.
-	fmt.Printf("==> writing %s\n", o.out)
-	if err := writeMetrics(o); err != nil {
+	// Try the first refresh before registering the agent so a missing token
+	// is reported here. A recorded wait can finish on a scheduled run.
+	skipped, err := writeMetrics(o)
+	if err != nil {
 		return err
+	}
+	if skipped != nil {
+		fmt.Printf("==> skipped the initial refresh of %s: %s\n", o.out, skipped.reason)
+	} else {
+		fmt.Printf("==> wrote %s\n", o.out)
 	}
 
 	args := agentCommand(o, bin, extraArgs)
@@ -136,14 +139,15 @@ func installAgent(o options, extraArgs []string) error {
 	}
 
 	fmt.Printf(`
-Done. %s now refreshes every %d seconds.
+Done. The agent checks for updates every %d seconds.
 
-Register the file in RunCat Neo:
+Once the metrics file exists, register it in RunCat Neo:
   Settings > Metrics > Custom Metrics > +
-  ~/.config is hidden, so press Cmd+Shift+G and paste the path above.
+  ~/.config is hidden, so press Cmd+Shift+G and paste this path:
+  %s
 
 Errors from the scheduled runs land in %s
-`, o.out, o.interval, logPath(o))
+`, o.interval, o.out, logPath(o))
 	return nil
 }
 
@@ -340,7 +344,10 @@ func showStatus(o options) error {
 	reportBinaries(st, o)
 	fmt.Printf("log      %s\n", exists(logPath(o)))
 	fmt.Printf("metrics  %s\n", o.out)
-	fmt.Printf("backoff  %s\n", loadState(o).describe(time.Now()))
+	fmt.Printf("backoff  %s\n", st.describe(time.Now()))
+	if o.provider == "claude" && st.ClaudeAuthExpiresAt != nil && *st.ClaudeAuthExpiresAt > 0 {
+		fmt.Printf("auth     %s\n", claudeAuthWait)
+	}
 
 	data, err := os.ReadFile(o.out)
 	if err != nil {
