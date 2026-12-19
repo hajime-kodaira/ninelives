@@ -57,7 +57,7 @@ Codex 側は Claude の `/usage` と同じく非公式エンドポイントで�
 
 ## Antigravity の usage（別カード）
 
-[Antigravity CLI v1.5.22 以降](https://antigravity.google/docs/cli/commands/usage/) の `agy usage --json` を使います。認証は CLI に任せます。Google アカウントでログインしておいてください。Gemini API キーでのログインには対応していません。
+[Antigravity CLI](https://antigravity.google/docs/cli/commands/usage/) の `agy usage --json` を使います。残量が不明な場合とゼロの場合を区別するため、ninelives のサポート対象は **v1.5.28 以降**です。Google アカウントでログインしておいてください。Gemini API キーでのログインには対応していません。
 
 ```bash
 ninelives antigravity -stdout    # カードの内容を確認
@@ -66,7 +66,7 @@ ninelives antigravity status
 ninelives antigravity uninstall
 ```
 
-RunCat Neo の「設定 → メトリクス → カスタムメトリクス → +」で `~/.config/runcat-neo-metrics/antigravity.json` を選ぶと、次のように表示されます。
+RunCat Neo の「設定 → メトリクス → カスタムメトリクス → +」で `~/.config/runcat-neo-metrics/antigravity.json` を選びます。以下は複数の枠がある場合の表示例です。手元で実測したのは Gemini の週間枠のみで、5 時間枠と Claude/GPT 枠は未実測です。
 
 ```
 ✨ 82%
@@ -80,9 +80,9 @@ RunCat Neo の「設定 → メトリクス → カスタムメトリクス → 
 ```
 
 - **カード**には、CLI が残りの割合を返した枠だけを表示します。回数だけの枠と AI クレジットは表示しません。リセット時刻がない行は残量だけを表示します。
-- **メニューバー**は Gemini の 5 時間枠が既定です。`-bar 7d` で週間枠を選べます。どちらか一方しかない場合はその枠を使い、両方ともない場合は `—` を表示します。`-bar min` は Claude/GPT も含めた全行の最小値です。`-lives` も使えます。
+- **メニューバー**は Gemini の 5 時間枠が既定です。`-bar 7d` で週間枠を選べます。選んだ枠自体が応答にない場合だけ、もう一方の枠を使います。選んだ枠の残量が不明な場合や Gemini の両枠がない場合は `—` を表示します。明示的なゼロは `0%` です。`-bar min` は Claude/GPT を含め、残量が分かる行の最小値です。`-lives` も使えます。
 - **自動更新**には専用のエージェント `io.local.ninelives.antigravity` を使います。`agy` は PATH、`~/.gemini/bin/agy`、`~/.local/bin/agy` の順に探します。launchd の PATH はターミナルと異なるので、自動更新だけ失敗する場合は `ninelives antigravity status` と `~/Library/Logs/ninelives-antigravity.log` を確認してください。
-- **取得に失敗した場合**は最後のカードを残します。同じ失敗は一度だけログに記録します。`agy usage --json` で動作を確認し、認証が切れていれば `agy` でログインし直してください。CLI のエラーから 429 を検出した場合は `.ninelives-antigravity-state.json` に待機を記録し、5 分間更新を休みます。
+- **取得に失敗した場合**や残量の割合が分かる行が一つもない場合は、最後のカードを残します。定期実行では同じ失敗を一度だけログに記録します。`-stdout` で先にエラーを確認しても、定期実行の初回ログは残ります。`agy usage --json` で動作を確認し、認証が切れていれば `agy` でログインし直してください。CLI のエラーから 429 を検出した場合は `.ninelives-antigravity-state.json` に待機を記録し、5 分間更新を休みます。
 
 ## 必要なもの
 
@@ -91,7 +91,7 @@ RunCat Neo の「設定 → メトリクス → カスタムメトリクス → 
 - Go 1.22 以降（ビルド時のみ）
 - Claude カードを出す場合のみ: Claude Code でログイン済みであること（`claude` を一度起動すればトークンが保存されます）
 - Codex カードを出す場合のみ: Codex CLI でログイン済みであること（`codex` を一度起動すれば `~/.codex/auth.json` が保存されます）
-- Antigravity カードを出す場合のみ: [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/) v1.5.22 以降で Google アカウントにログイン済みであること
+- Antigravity カードを出す場合のみ: [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/) v1.5.28 以降で Google アカウントにログイン済みであること
 
 ## インストール
 

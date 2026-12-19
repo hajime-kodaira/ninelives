@@ -26,7 +26,7 @@ func findAgy() (string, error) {
 			return path, nil
 		}
 	}
-	return "", errors.New("agy not found: install Antigravity CLI v1.5.22 or later and sign in with `agy`")
+	return "", errors.New("agy not found: install Antigravity CLI v1.5.28 or later and sign in with `agy`")
 }
 
 type agyUsage struct {
@@ -70,20 +70,35 @@ func fetchAntigravity(timeout time.Duration) (*agyUsage, error) {
 		if err == nil && !parsed {
 			return nil, errors.New("invalid JSON from Antigravity: check `agy usage --json`")
 		}
-		return nil, errors.New("agy usage failed: sign in with `agy` and check `agy usage --json` (requires v1.5.22 or later)")
+		return nil, errors.New("agy usage failed: sign in with `agy` and check `agy usage --json` (requires v1.5.28 or later)")
 	}
 	return result, nil
 }
 
 type agyBucket struct {
-	ID        string    `json:"id"`
-	Window    string    `json:"window"`
-	Remaining *float64  `json:"remaining_fraction"`
-	Reset     resetTime `json:"reset_time"`
+	ID        string          `json:"id"`
+	Window    string          `json:"window"`
+	Remaining json.RawMessage `json:"remaining_fraction"`
+	Reset     resetTime       `json:"reset_time"`
 }
 
-func (u *agyUsage) rows() ([]row, error) {
-	var rows []row
+// Prefer an explicit window. The ID can still identify the period when
+// the CLI omits the window or introduces a different spelling.
+func (b agyBucket) windowLabel() string {
+	suffix := b.ID[strings.LastIndex(b.ID, "-")+1:]
+	for _, name := range []string{b.Window, suffix} {
+		switch strings.ToLower(name) {
+		case "5h", "five_hour", "five-hour":
+			return "5h"
+		case "7d", "weekly":
+			return "7d"
+		}
+	}
+	return b.Window
+}
+
+func (u *agyUsage) rows(bar string) (rows []row, barUnknown bool, err error) {
+	var selected, available bool
 	for _, data := range u.Command.Data.Groups {
 		var group struct {
 			Name    string            `json:"name"`
@@ -93,10 +108,8 @@ func (u *agyUsage) rows() ([]row, error) {
 			continue
 		}
 		for _, raw := range group.Buckets {
-			// A count-only limit has no fraction. An explicit zero means
-			// exhausted and must still take part in -bar min.
 			var b agyBucket
-			if json.Unmarshal(raw, &b) != nil || b.Remaining == nil || *b.Remaining < 0 || *b.Remaining > 1 {
+			if json.Unmarshal(raw, &b) != nil {
 				continue
 			}
 			label := group.Name
@@ -106,22 +119,28 @@ func (u *agyUsage) rows() ([]row, error) {
 			case strings.HasPrefix(b.ID, "3p-"), strings.EqualFold(label, "Claude and GPT models"):
 				label = "Claude/GPT"
 			}
-			window := b.Window
-			if window == "weekly" {
-				window = "7d"
-			}
+			window := b.windowLabel()
 			if label == "" || window == "" {
 				continue
 			}
-			r := row{label: label + " " + window, used: 100 - *b.Remaining*100, resets: b.Reset.Time}
+			r := row{label: label + " " + window, resets: b.Reset.Time}
 			if label == "Gemini" && (window == "5h" || window == "7d") {
 				r.key = window
+				selected = selected || window == bar
 			}
+			// Since agy v1.5.28 an unknown balance omits the fraction.
+			// Remember the window even when we cannot render its row.
+			var remaining *float64
+			if json.Unmarshal(b.Remaining, &remaining) != nil || remaining == nil || *remaining < 0 || *remaining > 1 {
+				continue
+			}
+			available = available || r.key == bar
+			r.used = 100 - *remaining*100
 			rows = append(rows, r)
 		}
 	}
 	if len(rows) == 0 {
-		return nil, errors.New("no percentage limits in Antigravity usage: check `agy usage --json`")
+		return nil, false, errors.New("no percentage limits in Antigravity usage: check `agy usage --json`")
 	}
 	// agy reports weekly before 5h. Put the primary windows first so
 	// barValue's fallback stays on Gemini even on weekly-only plans.
@@ -132,14 +151,15 @@ func (u *agyUsage) rows() ([]row, error) {
 		}
 		return a.label < b.label
 	})
-	return rows, nil
+	return rows, selected && !available, nil
 }
 
 func encodeAntigravityCard(o options, st state) ([]byte, *refreshSkip, error) {
 	u, err := fetchAntigravity(o.timeout)
 	var rows []row
+	var barUnknown bool
 	if err == nil {
-		rows, err = u.rows()
+		rows, barUnknown, err = u.rows(o.bar)
 	}
 	if err != nil {
 		var rl *rateLimitError
@@ -149,14 +169,21 @@ func encodeAntigravityCard(o options, st state) ([]byte, *refreshSkip, error) {
 		} else {
 			st.clearBackoff()
 		}
+		// Probes share the rate limit but cannot announce errors in
+		// the agent's log. Leave its last reported diagnostic alone.
+		if o.stdout {
+			if rl != nil {
+				saveState(o, st)
+			}
+			return nil, nil, err
+		}
 		repeated := st.AntigravityNote == err.Error()
 		if !repeated || rl != nil {
 			st.AntigravityNote = err.Error()
 			saveState(o, st)
 		}
-		// Only install sets an interval. It and -stdout must still
-		// explain a persistent error when the user retries manually.
-		if repeated && !o.stdout && o.interval == 0 {
+		// Only install sets an interval and must report a failed refresh.
+		if repeated && o.interval == 0 {
 			return nil, &refreshSkip{reason: err.Error()}, nil
 		}
 		return nil, nil, err
@@ -167,7 +194,7 @@ func encodeAntigravityCard(o options, st state) ([]byte, *refreshSkip, error) {
 		saveState(o, st)
 	}
 	c := buildWindowCard(rows, o, time.Now())
-	if o.bar != "min" && rows[0].key == "" {
+	if barUnknown || (o.bar != "min" && rows[0].key == "") {
 		c.MetricsBarValue = "—"
 	}
 	enc, err := json.MarshalIndent(c, "", "  ")

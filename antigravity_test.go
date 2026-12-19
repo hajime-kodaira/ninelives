@@ -43,8 +43,8 @@ func TestAntigravityWindows(t *testing.T) {
 	if err := json.Unmarshal([]byte(sample), &u); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := u.rows()
-	if err != nil || len(rows) != 4 {
+	rows, unknown, err := u.rows("5h")
+	if err != nil || unknown || len(rows) != 4 {
 		t.Fatalf("rows = %+v, %v", rows, err)
 	}
 	for i, want := range []string{"Gemini 5h", "Gemini 7d", "Claude/GPT 5h", "Claude/GPT 7d"} {
@@ -145,6 +145,70 @@ func TestAntigravityThirdPartyOnly(t *testing.T) {
 		if err := json.Unmarshal(got, &c); err != nil || c.MetricsBarValue != want {
 			t.Errorf("bar %s: %s, %v", bar, got, err)
 		}
+	}
+}
+
+// An absent bucket can mean a weekly-only plan. A bucket with an unknown
+// balance must never borrow a different window's percentage.
+func TestAntigravityWindowSelection(t *testing.T) {
+	o := fakeAgy(t)
+	const weekly = `{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.65}`
+	const five = `{"id":"gemini-5h","window":"5h","remaining_fraction":0.12}`
+	for _, tc := range []struct {
+		name, buckets, bar, want string
+	}{
+		{"five hour alias", weekly + `,{"window":"five_hour","remaining_fraction":0}`, "5h", "0%"},
+		{"id suffix", weekly + `,{"id":"gemini-5h","window":"other","remaining_fraction":0.12}`, "5h", "12%"},
+		{"long id", weekly + `,{"id":"gemini-pro-5h","remaining_fraction":0.12}`, "5h", "12%"},
+		{"explicit window wins", weekly + `,{"id":"gemini-weekly","window":"5h","remaining_fraction":0.12}`, "5h", "12%"},
+		{"weekly id", five + `,{"id":"gemini-weekly","remaining_fraction":0.65}`, "7d", "65%"},
+		{"missing five hour value", weekly + `,{"window":"5h"}`, "5h", "—"},
+		{"missing weekly value", five + `,{"window":"weekly","remaining_fraction":null}`, "7d", "—"},
+		{"invalid value", weekly + `,{"window":"5h","remaining_fraction":"bad"}`, "5h", "—"},
+		{"minimum ignores unknown", weekly + `,{"id":"gemini-5h"}`, "min", "65%"},
+		{"weekly only", weekly, "5h", "65%"},
+		{"five hour only", five, "7d", "12%"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o.bar = tc.bar
+			t.Setenv("NINELIVES_TEST_AGY", `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[`+tc.buckets+`]}]}}}`)
+			got, skip, err := encodeCard(o)
+			if err != nil || skip != nil {
+				t.Fatalf("skip=%v err=%v", skip, err)
+			}
+			var c card
+			if err := json.Unmarshal(got, &c); err != nil || c.MetricsBarValue != tc.want {
+				t.Errorf("want %s, got %s, %v", tc.want, got, err)
+			}
+		})
+	}
+}
+
+// A probe must not consume the agent's first diagnostic, even though both
+// callers share the same rate limit.
+func TestAntigravityProbeBeforeAgent(t *testing.T) {
+	o := fakeAgy(t)
+	t.Setenv("NINELIVES_TEST_AGY", "failed")
+	o.stdout = true
+	if err := runOnce(o); err == nil {
+		t.Fatal("probe hid the CLI error")
+	}
+	o.stdout = false
+	if err := runOnce(o); err == nil {
+		t.Fatal("probe suppressed the agent's first error")
+	}
+	if err := runOnce(o); err != nil {
+		t.Fatalf("agent repeated its error: %v", err)
+	}
+	note := loadState(o).AntigravityNote
+	t.Setenv("NINELIVES_TEST_AGY", "limited")
+	o.stdout = true
+	if err := runOnce(o); err == nil {
+		t.Fatal("probe hid the rate limit")
+	}
+	st := loadState(o)
+	if _, waiting := st.waiting(time.Now()); !waiting || st.Strikes != 1 || st.AntigravityNote != note {
+		t.Fatalf("probe must only record backoff: %+v", st)
 	}
 }
 

@@ -473,7 +473,7 @@ func usageText(w *os.File) {
 usage:
   ninelives [flags]              fetch Claude usage once and write the metrics file
   ninelives codex [flags]        same, for OpenAI Codex (a separate card)
-  ninelives antigravity [flags]  same, via agy usage --json (CLI v1.5.22+)
+  ninelives antigravity [flags]  same, via agy usage --json (CLI v1.5.28+)
   ninelives install [flags]      install a launchd agent that refreshes it
   ninelives codex install [flags]
   ninelives antigravity install [flags]
