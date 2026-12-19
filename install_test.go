@@ -90,10 +90,10 @@ func TestAgentArgsOnlyCarriesExplicitFlags(t *testing.T) {
 	}
 }
 
-// Keep the 60s floor derived from Claude's measured budget, for both providers.
+// Keep the 60s floor derived from Claude's measured budget, for all providers.
 func TestValidateInterval(t *testing.T) {
 	for _, n := range []int{59, 30, 1, 0, -5} {
-		for _, prov := range []string{"claude", "codex"} {
+		for _, prov := range []string{"claude", "codex", "antigravity"} {
 			if err := validateInterval(n, prov); err == nil {
 				t.Errorf("-interval %d (%s) was accepted", n, prov)
 			}
@@ -111,8 +111,8 @@ func TestValidateInterval(t *testing.T) {
 	if intervalNote(300, "claude") != "" || intervalNote(defaultInterval, "claude") != "" {
 		t.Error("no note expected at or above the default interval")
 	}
-	if intervalNote(60, "codex") != "" {
-		t.Error("the budget note is a Claude fact and must not appear for codex")
+	if intervalNote(60, "codex") != "" || intervalNote(60, "antigravity") != "" {
+		t.Error("the budget note is a Claude fact and must not appear for other providers")
 	}
 	if !strings.Contains(intervalNote(60, "claude"), "5 of the 5 requests") {
 		t.Errorf("note at the floor = %q", intervalNote(60, "claude"))

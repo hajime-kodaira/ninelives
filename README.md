@@ -1,6 +1,6 @@
 # ninelives
 
-Claude と OpenAI Codex CLI の**残り使用率**を [RunCat Neo](https://kyome.io/runcat/) のメニューバーに出す macOS 向けの小さな Go ツールです。猫の九生（nine lives）＝残機、という名前です。
+Claude、OpenAI Codex、Google Antigravity の**残り使用率**を [RunCat Neo](https://kyome.io/runcat/) のメニューバーに出す macOS 向けの小さな Go ツールです。猫の九生（nine lives）＝残機、という名前です。
 
 ```
 🩺 57%      ← メニューバー（Claude）
@@ -55,17 +55,47 @@ Codex 側は Claude の `/usage` と同じく非公式エンドポイントで�
 - **401 が続くとき**は ChatGPT トークンが失効しています。更新は Codex CLI 自身がやるので、`codex` を一度起動すれば直ります。
 - **レート制限は未計測です。** Codex CLI 自身が同じエンドポイントを常時ポーリングしているため既定の 120 秒間隔で問題なかったですが、429 を食らったら Claude と同じ仕組みで backoff します（`ninelives codex status` の `backoff` 行で確認できます）。
 
+## Antigravity の usage（別カード）
+
+[Antigravity CLI](https://antigravity.google/docs/cli/commands/usage/) の `agy usage --json` を使います。残量が不明な場合とゼロの場合を区別するため、ninelives のサポート対象は **v1.5.28 以降**です。Google アカウントでログインしておいてください。Gemini API キーでのログインには対応していません。
+
+```bash
+ninelives antigravity -stdout    # カードの内容を確認
+ninelives antigravity install    # 120 秒ごとに更新
+ninelives antigravity status
+ninelives antigravity uninstall
+```
+
+RunCat Neo の「設定 → メトリクス → カスタムメトリクス → +」で `~/.config/runcat-neo-metrics/antigravity.json` を選びます。以下は複数の枠がある場合の表示例です。手元で実測したのは Gemini の週間枠のみで、5 時間枠と Claude/GPT 枠は未実測です。
+
+```
+✨ 82%
+┌─────────────────────────────────────────────┐
+│ Antigravity                                 │
+│ Gemini 5h      82% left · 2h15m  ████████░░ │
+│ Gemini 7d      65% left · 3d12h  ███████░░░ │
+│ Claude/GPT 5h  95% left · 4h10m  ██████████ │
+│ Claude/GPT 7d  90% left · 5d02h  █████████░ │
+└─────────────────────────────────────────────┘
+```
+
+- **カード**には、CLI が残りの割合を返した枠だけを表示します。回数だけの枠と AI クレジットは表示しません。リセット時刻がない行は残量だけを表示します。
+- **メニューバー**は Gemini の 5 時間枠が既定です。`-bar 7d` で週間枠を選べます。選んだ枠自体が応答にない場合だけ、もう一方の枠を使います。選んだ枠の残量が不明な場合や Gemini の両枠がない場合は `—` を表示します。明示的なゼロは `0%` です。`-bar min` は Claude/GPT を含め、残量が分かる行の最小値です。`-lives` も使えます。
+- **自動更新**には専用のエージェント `io.local.ninelives.antigravity` を使います。`agy` は PATH、`~/.gemini/bin/agy`、`~/.local/bin/agy` の順に探します。launchd の PATH はターミナルと異なるので、自動更新だけ失敗する場合は `ninelives antigravity status` と `~/Library/Logs/ninelives-antigravity.log` を確認してください。
+- **取得に失敗した場合**や残量の割合が分かる行が一つもない場合は、最後のカードを残します。定期実行では同じ失敗を一度だけログに記録します。`-stdout` で先にエラーを確認しても、定期実行の初回ログは残ります。`agy usage --json` で動作を確認し、認証が切れていれば `agy` でログインし直してください。CLI のエラーから 429 を検出した場合は `.ninelives-antigravity-state.json` に待機を記録し、5 分間更新を休みます。
+
 ## 必要なもの
 
 - macOS
 - [RunCat Neo](https://kyome.io/runcat/)
 - Go 1.22 以降（ビルド時のみ）
-- Claude Code でログイン済みであること（`claude` を一度起動すればトークンが保存されます）
-- Codex カードも出す場合のみ: Codex CLI でログイン済みであること（`codex` を一度起動すれば `~/.codex/auth.json` が保存されます）
+- Claude カードを出す場合のみ: Claude Code でログイン済みであること（`claude` を一度起動すればトークンが保存されます）
+- Codex カードを出す場合のみ: Codex CLI でログイン済みであること（`codex` を一度起動すれば `~/.codex/auth.json` が保存されます）
+- Antigravity カードを出す場合のみ: [Antigravity CLI](https://antigravity.google/docs/cli/getting-started/) v1.5.28 以降で Google アカウントにログイン済みであること
 
 ## インストール
 
-clone は不要です。3通りあります。
+clone は不要です。3通りあります。以下は Claude の例です。Codex だけを使う場合は `ninelives install` を `ninelives codex install` に、Antigravity だけを使う場合は `ninelives antigravity install` に読み替えてください。
 
 ### 1. `go install`（Go がある人向け）
 
@@ -156,27 +186,31 @@ backoff  none
 ```
 ninelives [flags]              1回だけ取得して metrics ファイルを書く
 ninelives codex [flags]        同左（Codex 側の codex.json に）
+ninelives antigravity [flags]  同左（Antigravity 側の antigravity.json に）
 ninelives install [flags]      定間隔で更新する launchd エージェントを登録する
 ninelives codex install [flags]  同左（別エージェント io.local.ninelives.codex に）
+ninelives antigravity install [flags]  同左（別エージェント io.local.ninelives.antigravity に）
 ninelives uninstall            エージェントを解除して書いたものを消す
 ninelives codex uninstall
+ninelives antigravity uninstall
 ninelives status               登録状況と最後に書いたカードを表示する
 ninelives codex status
+ninelives antigravity status
 ninelives version
 ```
 
 | フラグ | 既定値 | 説明 |
 | --- | --- | --- |
-| `-out` | `claude.json` / `codex.json`（`~/.config/runcat-neo-metrics/` 内） | 出力先 |
+| `-out` | `claude.json` / `codex.json` / `antigravity.json`（`~/.config/runcat-neo-metrics/` 内） | 出力先 |
 | `-lives` | false | `57%` ではなく `6/9` で表示する |
-| `-extra` | false | ツールが認識していない枠も行に出す（Claude。Codex では何もしない） |
+| `-extra` | false | ツールが認識していない枠も行に出す（Claude のみ） |
 | `-credits` | false | 追加クレジットの使用額を行に出す（Claude） |
 | `-bar` | `5h` | メニューバーに出す窓。`5h` / `7d` / `min`（最も残りが少ないもの） |
-| `-title` | `Claude` / `Codex` | カードのタイトル |
-| `-symbol` | `staroflife` / `bolt` | カードの SF Symbol 名 |
-| `-timeout` | `15s` | HTTP タイムアウト |
-| `-raw` | false | 実行をまたぐ待機やローカルの期限を確認せず API を呼び、生レスポンスを表示して終了。ヘッダは標準エラーに出ます（`run` のみ） |
-| `-stdout` | false | カードを標準出力へ。Claude が更新待ちの場合は標準エラーに理由を表示し、終了コード 0 で終了（`run` のみ） |
+| `-title` | `Claude` / `Codex` / `Antigravity` | カードのタイトル |
+| `-symbol` | `staroflife` / `bolt` / `sparkles` | カードの SF Symbol 名 |
+| `-timeout` | `15s` | HTTP または `agy` のタイムアウト |
+| `-raw` | false | 待機状態やローカルの期限を確認せず、生レスポンスを表示します。Claude / Codex はヘッダも標準エラーに出します。Antigravity は `agy usage --json` の成功時の出力を表示します（`run` のみ） |
+| `-stdout` | false | カードを標準出力へ。Claude / Antigravity が更新待ちの場合は標準エラーに理由を表示し、終了コード 0 で終了（`run` のみ） |
 | `-bin` | | バイナリをここにコピーしてそれを登録する（`install` のみ） |
 | `-interval` | `120` | 更新間隔（秒）。下限 60（`install` のみ） |
 | `-dry-run` | false | 登録せず plist を表示して終了（`install` のみ） |
@@ -203,16 +237,17 @@ ninelives version
 
 | ファイル | 役割 |
 | --- | --- |
-| `main.go` | サブコマンドとプロバイダ（claude/codex）の振り分けとフラグ |
+| `main.go` | サブコマンドとプロバイダ（claude/codex/antigravity）の振り分けとフラグ |
 | `usage.go` | Claude の認証トークンの取得と usage エンドポイント |
 | `codex.go` | Codex の認証トークンの取得と wham エンドポイント（usage / reset credits） |
+| `antigravity.go` | Antigravity CLI の実行とモデルグループ別の残量取得 |
 | `card.go` | RunCat Neo のカード生成と整形 |
 | `state.go` | 実行をまたぐ 429 のバックオフ、Claude の認証待ち、通知済みの状態 |
 | `install.go` | launchd エージェントの登録・解除・状態表示 |
 
 ## 注意点
 
-**エンドポイントは非公式です。** 公式ドキュメントに記載がなく、ベータヘッダが `oauth-2025-04-20` と日付付きになっている＝一度は変わっている証拠なので、将来予告なく壊れる可能性があります。壊れたら `-raw` でレスポンスを見てください。レスポンスの形が変わっても動くよう、新しい `limits` 配列と古い `five_hour` / `seven_day` の両方を読めるようにしてあります。
+**Claude と Codex のエンドポイントは非公式です。** 公式ドキュメントに記載がなく、ベータヘッダが `oauth-2025-04-20` と日付付きになっている＝一度は変わっている証拠なので、将来予告なく壊れる可能性があります。壊れたら `-raw` でレスポンスを見てください。レスポンスの形が変わっても動くよう、新しい `limits` 配列と古い `five_hour` / `seven_day` の両方を読めるようにしてあります。
 
 ### 知らない枠が増えたとき
 

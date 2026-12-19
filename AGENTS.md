@@ -1,13 +1,13 @@
 # AGENTS.md
 
-ninelives は Claude と Codex の残り使用率を RunCat Neo のカードに書く macOS 向けの Go ツール。
+ninelives は Claude、Codex、Antigravity の残り使用率を RunCat Neo のカードに書く macOS 向けの Go ツール。
 標準ライブラリのみ、単一パッケージ `main`、シェルスクリプト無し。ファイル構成は README の「構成」表を参照。
 ここには、コードや README から導けないことだけを書く。
 
 ## コマンド
 
 - 検証は CI と同じ順で: `gofmt -l .`（出力が空であること）→ `go vet ./...` → `go test ./...` → `GOOS=darwin GOARCH=arm64 go build ./...`
-- 手動確認: `go run . -stdout` / `go run . codex -stdout`（カードを標準出力に）、`-raw`（生レスポンスと応答ヘッダ）、`install -dry-run`（plist だけ表示）
+- 手動確認: `go run . -stdout` / `go run . codex -stdout` / `go run . antigravity -stdout`（カードを標準出力に）、`-raw`（生レスポンス、Claude と Codex は応答ヘッダも）、`install -dry-run`（plist だけ表示）
 - **`install` / `uninstall` は頼まれない限り実行しない。** 開発機の launchd エージェントと `~/Library` を書き換える。
 - テストはネットワークにも launchd にも触れない。`codexGet` のテストは httptest でローカルポートを listen するので、listen を禁じる sandbox では失敗する（コードの問題ではない）。
 
@@ -27,6 +27,7 @@ ninelives は Claude と Codex の残り使用率を RunCat Neo のカードに�
 
 - Claude usage: 5 分あたり 5 リクエスト。6 本目で 429 と `Retry-After: 300`。成功応答にレート制限ヘッダは付かない。既定 120 秒は Claude Code 自身の `/usage` と枠を分け合うため。
 - Codex: `wham/usage` と `wham/rate-limit-reset-credits` の 2 GET/回。レート制限は未計測。Resets は専用エンドポイントの `available_count` を使う。`wham/usage` 側の値は Codex アプリの表示と食い違った（2026-09 時点で 3 対 1）。
+- Antigravity: 2026-12-19 に agy v1.6.1 の `agy usage --json` で確認したプランでは Gemini の週間枠（`gemini-weekly`、`window: "weekly"`）だけが返った。5 時間枠とレート制限は手元では未計測。CLI のエラー文から 429 を検出した場合は固定で 5 分間待機する。
 - Go 1.22 のツールチェーンは LC_UUID 無しの Mach-O を作り、現行の macOS が起動を拒む。CI とリリースは `stable` を使い、go.mod の 1.22 は言語バージョンの下限として残す。
 - Claude usage の追加観測: 5 分枠は 2026-08-31 の実測。2026-11-28 に確認した 2026-08-31 以降のログでは、429 の 125 件すべてが `Retry-After: 3600` 相当。401 の繰り返しが影響したか、制限が変わったかは未確認。
 

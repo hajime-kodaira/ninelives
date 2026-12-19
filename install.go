@@ -27,13 +27,8 @@ const (
 	defaultInterval = 120
 )
 
-// agentLabelFor names the launchd agent per provider. Codex gets its own so
-// both cards can run side by side without one booting out the other.
 func agentLabelFor(provider string) string {
-	if provider == "codex" {
-		return "io.local.ninelives.codex"
-	}
-	return "io.local.ninelives"
+	return "io.local.ninelives" + providerSuffix(provider, ".")
 }
 
 func plistPath(o options) string {
@@ -41,10 +36,7 @@ func plistPath(o options) string {
 }
 
 func logPath(o options) string {
-	name := "ninelives.log"
-	if o.provider == "codex" {
-		name = "ninelives-codex.log"
-	}
+	name := "ninelives" + providerSuffix(o.provider, "-") + ".log"
 	return filepath.Join(homeDir(), "Library", "Logs", name)
 }
 
@@ -56,17 +48,16 @@ func validateInterval(n int, provider string) error {
 	if n >= minInterval {
 		return nil
 	}
-	if provider == "codex" {
+	if provider != "claude" {
 		return fmt.Errorf("-interval %d is below the %ds floor", n, minInterval)
 	}
 	return fmt.Errorf("-interval %d is below the %ds floor: Claude's measured budget is 5 requests per 5 minutes", n, minInterval)
 }
 
 // intervalNote warns when the agent would eat most of the shared budget. The
-// budget is a measured fact about the Claude endpoint; the codex endpoints are
-// unmeasured, so there is no equivalent note to make there.
+// budget was measured only for the Claude endpoint.
 func intervalNote(n int, provider string) string {
-	if n >= defaultInterval || provider == "codex" {
+	if n >= defaultInterval || provider != "claude" {
 		return ""
 	}
 	return fmt.Sprintf("note: at %ds this uses %d of the 5 requests each 5 minute window, leaving little for Claude Code's own /usage", n, 300/n)
@@ -155,8 +146,8 @@ Errors from the scheduled runs land in %s
 // prefix when this card is not the claude one, then the user's flags.
 func agentCommand(o options, bin string, extra []string) []string {
 	args := []string{bin}
-	if o.provider == "codex" {
-		args = append(args, "codex")
+	if o.provider != "" && o.provider != "claude" {
+		args = append(args, o.provider)
 	}
 	args = append(args, "-out", o.out)
 	return append(args, extra...)
@@ -345,6 +336,9 @@ func showStatus(o options) error {
 	fmt.Printf("log      %s\n", exists(logPath(o)))
 	fmt.Printf("metrics  %s\n", o.out)
 	fmt.Printf("backoff  %s\n", st.describe(time.Now()))
+	if o.provider == "antigravity" && st.AntigravityNote != "" {
+		fmt.Printf("last error  %s\n", st.AntigravityNote)
+	}
 	if o.provider == "claude" && st.ClaudeAuthExpiresAt != nil && *st.ClaudeAuthExpiresAt > 0 {
 		fmt.Printf("auth     %s\n", claudeAuthWait)
 	}
