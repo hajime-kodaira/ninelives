@@ -12,6 +12,8 @@ import (
 )
 
 type state struct {
+	// Persist only our own diagnostic, never the CLI's output.
+	AntigravityNote string `json:"antigravityNote,omitempty"`
 	// BackoffUntil is when the server said the window resets.
 	BackoffUntil time.Time `json:"backoffUntil,omitempty"`
 	// Strikes counts consecutive 429s, for status output only.
@@ -63,13 +65,9 @@ func (s *state) noteWindows(names []string) []string {
 // out of the way of RunCat's file picker. The name is keyed by provider, not
 // by the -out file: the claude card keeps its historical name whatever -out
 // says (so an existing install pointed at a custom file keeps its backoff
-// record), and the codex card gets one of its own, so two cards sharing a
-// directory do not fight over a single backoff.
+// record). Other providers in that directory get separate backoffs.
 func statePath(o options) string {
-	name := ".ninelives-state.json"
-	if o.provider == "codex" {
-		name = ".ninelives-codex-state.json"
-	}
+	name := ".ninelives" + providerSuffix(o.provider, "-") + "-state.json"
 	return filepath.Join(filepath.Dir(o.out), name)
 }
 

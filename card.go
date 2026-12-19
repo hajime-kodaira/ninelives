@@ -59,20 +59,24 @@ func buildCard(u usage, o options, now time.Time) card {
 // count is not a percentage, so like Claude's credits it gets no bar. A nil
 // resets drops the row: its fetch failed, and that must not cost the card.
 func buildCodexCard(u codexUsage, resets *codexResets, o options, now time.Time) card {
-	c := card{
-		Title:           o.title,
-		Symbol:          o.symbol,
-		LastUpdatedDate: now.UTC().Format(time.RFC3339),
-	}
-	rows := u.rows()
-	for _, r := range rows {
-		c.Metrics = append(c.Metrics, windowRow(r, o, now))
-	}
+	c := buildWindowCard(u.rows(), o, now)
 	if resets != nil {
 		c.Metrics = append(c.Metrics, metric{
 			Title:          "Resets",
 			FormattedValue: fmt.Sprintf("%d available", resets.AvailableCount),
 		})
+	}
+	return c
+}
+
+func buildWindowCard(rows []row, o options, now time.Time) card {
+	c := card{
+		Title:           o.title,
+		Symbol:          o.symbol,
+		LastUpdatedDate: now.UTC().Format(time.RFC3339),
+	}
+	for _, r := range rows {
+		c.Metrics = append(c.Metrics, windowRow(r, o, now))
 	}
 	c.MetricsBarValue = shortValue(barValue(rows, o.bar), o.lives)
 	return c

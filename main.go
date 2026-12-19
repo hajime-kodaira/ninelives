@@ -1,6 +1,5 @@
-// ninelives reports how much of your Claude usage allowance is left and writes
-// it as a RunCat Neo custom metrics card. `ninelives codex` does the same for
-// OpenAI Codex, as a separate card and a separate launchd agent.
+// ninelives reports remaining usage allowances as RunCat Neo custom metrics.
+// Claude, Codex and Antigravity each have their own card and launchd agent.
 //
 // Claude data source: GET https://api.anthropic.com/api/oauth/usage — the
 // endpoint Claude Code's /usage command calls. It is undocumented and may
@@ -13,11 +12,11 @@
 // for its rate-limit display. Also undocumented. Authentication reuses the
 // ChatGPT tokens Codex CLI already stores in ~/.codex/auth.json.
 //
-// Limits are shared per account, so these numbers match what Claude Desktop
-// shows under Settings > Usage and what the Codex app shows for rate limits.
+// Antigravity data source: agy usage --json. The CLI handles authentication.
 //
 //	ninelives              write the Claude metrics file once
 //	ninelives codex        write the Codex metrics file once
+//	ninelives antigravity  write the Antigravity metrics file once
 //	ninelives install      register a launchd agent that keeps it fresh
 //	ninelives uninstall    undo that
 //	ninelives status       show what is registered and what it last wrote
@@ -85,47 +84,50 @@ func defaultOut(provider string) string {
 	return filepath.Join(homeDir(), ".config", "runcat-neo-metrics", metricsFile(provider))
 }
 
-// metricsFile is the file RunCat reads for each provider. Claude keeps its
-// historical name; codex is a sibling card in the same directory.
+// Claude predates the provider prefix and keeps its original agent and file
+// names so an upgrade still finds existing registrations and backoffs.
+func providerSuffix(provider, sep string) string {
+	switch provider {
+	case "codex", "antigravity":
+		return sep + provider
+	}
+	return ""
+}
+
 func metricsFile(provider string) string {
-	if provider == "codex" {
-		return "codex.json"
+	if provider == "" {
+		return "claude.json"
 	}
-	return "claude.json"
+	return provider + ".json"
 }
 
-// providerTitle and providerSymbol are the per-provider card defaults. Only
-// the card's look changes; every other flag means the same thing.
-func providerTitle(provider string) string {
-	if provider == "codex" {
-		return "Codex"
+func cardDefaults(provider string) (title, symbol string) {
+	switch provider {
+	case "codex":
+		return "Codex", "bolt"
+	case "antigravity":
+		return "Antigravity", "sparkles"
 	}
-	return "Claude"
-}
-
-func providerSymbol(provider string) string {
-	if provider == "codex" {
-		return "bolt"
-	}
-	return "staroflife"
+	return "Claude", "staroflife"
 }
 
 // bind registers the flags a subcommand accepts. Every subcommand shares the
 // card-shaping flags so `install -lives` and `run -lives` mean the same thing.
 func (o *options) bind(fs *flag.FlagSet, sub, provider string) {
 	o.provider = provider
+	title, symbol := cardDefaults(provider)
 	fs.StringVar(&o.out, "out", defaultOut(provider), "path to the metrics JSON RunCat Neo reads")
-	fs.StringVar(&o.title, "title", providerTitle(provider), "card title")
-	fs.StringVar(&o.symbol, "symbol", providerSymbol(provider), "SF Symbol name for the card")
+	fs.StringVar(&o.title, "title", title, "card title")
+	fs.StringVar(&o.symbol, "symbol", symbol, "SF Symbol name for the card")
 	fs.StringVar(&o.bar, "bar", "5h", "which window drives the menu bar value: 5h, 7d or min")
 	fs.BoolVar(&o.lives, "lives", false, `show "6/9" instead of "65%"`)
 	fs.BoolVar(&o.extra, "extra", false, "also show allowance windows the tool does not recognise")
 	fs.BoolVar(&o.credits, "credits", false, "also show extra-usage credits spent")
-	fs.DurationVar(&o.timeout, "timeout", 15*time.Second, "HTTP timeout")
+	fs.DurationVar(&o.timeout, "timeout", 15*time.Second, "HTTP or CLI timeout")
 
 	switch sub {
 	case "run":
-		fs.BoolVar(&o.raw, "raw", false, "print the raw API response to stdout and exit")
+		fs.BoolVar(&o.raw, "raw", false, "print the raw usage response to stdout and exit")
 		fs.BoolVar(&o.stdout, "stdout", false, "print the card to stdout instead of writing -out")
 	case "install":
 		fs.StringVar(&o.bin, "bin", "", "install the binary here first (default: launch it where it already is)")
@@ -166,7 +168,7 @@ func main() {
 	}
 }
 
-// splitCommand reads an optional provider prefix (claude, codex) and then the
+// splitCommand reads an optional provider prefix and then the
 // subcommand off the front of argv. The prefix defaults to claude, so every
 // existing invocation keeps meaning exactly what it meant before. It is a
 // function of its own so the parsing can be tested without running main.
@@ -176,7 +178,7 @@ func splitCommand(argv []string) (provider, sub string, args []string) {
 		return provider, sub, args
 	}
 	switch args[0] {
-	case "claude", "codex":
+	case "claude", "codex", "antigravity":
 		provider, args = args[0], args[1:]
 		if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 			sub, args = args[0], args[1:]
@@ -248,6 +250,14 @@ func runOnce(o options) error {
 // thing whose disagreement with wham/usage made a second endpoint necessary,
 // so -raw has to be able to see it too.
 func printRaw(o options) error {
+	if o.provider == "antigravity" {
+		u, err := fetchAntigravity(o.timeout)
+		if err != nil {
+			return err
+		}
+		_, err = os.Stdout.Write(pretty(u.raw))
+		return err
+	}
 	if o.provider == "codex" {
 		token, accountID, src, err := findCodexToken()
 		if err != nil {
@@ -308,6 +318,9 @@ func encodeCard(o options) ([]byte, *refreshSkip, error) {
 	// Keep Codex's explicit -stdout probe available during a backoff.
 	if d, waiting := st.waiting(time.Now()); waiting && (!o.stdout || o.provider != "codex") {
 		return nil, &refreshSkip{reason: fmt.Sprintf("rate limited, skipping for another %s", d)}, nil
+	}
+	if o.provider == "antigravity" {
+		return encodeAntigravityCard(o, st)
 	}
 	if o.provider == "codex" {
 		enc, err := encodeCodexCard(o)
@@ -455,36 +468,41 @@ func noteNewWindows(o options, u usage) {
 }
 
 func usageText(w *os.File) {
-	fmt.Fprint(w, `ninelives — how much Claude and Codex allowance is left, in the RunCat Neo menu bar
+	fmt.Fprint(w, `ninelives — remaining Claude, Codex and Antigravity allowances in RunCat Neo
 
 usage:
   ninelives [flags]              fetch Claude usage once and write the metrics file
   ninelives codex [flags]        same, for OpenAI Codex (a separate card)
+  ninelives antigravity [flags]  same, via agy usage --json (CLI v1.5.22+)
   ninelives install [flags]      install a launchd agent that refreshes it
   ninelives codex install [flags]
+  ninelives antigravity install [flags]
   ninelives uninstall            unload the agent and remove what it wrote
   ninelives codex uninstall
+  ninelives antigravity uninstall
   ninelives status               show the agent and the last written card
   ninelives codex status
+  ninelives antigravity status
   ninelives version
 
-The claude/codex prefix picks which card a command works on; it defaults to
-claude. Codex only changes the defaults of -out, -title and -symbol.
+The optional prefix selects the card (claude, codex or antigravity).
+The default is claude. Antigravity uses Gemini for 5h and 7d, all groups for min.
 
 flags (all subcommands):
   -out PATH        metrics file RunCat Neo reads
                     claude: ~/.config/runcat-neo-metrics/claude.json
                     codex:  ~/.config/runcat-neo-metrics/codex.json
+                    antigravity: ~/.config/runcat-neo-metrics/antigravity.json
   -lives           show "6/9" instead of "65%"
   -extra           also show allowance windows the tool does not recognise (claude)
   -credits         also show extra-usage credits spent (claude)
   -bar 5h|7d|min   which window drives the menu bar value (default 5h)
-  -title NAME      card title (claude: Claude, codex: Codex)
-  -symbol NAME     SF Symbol for the card (claude: staroflife, codex: bolt)
-  -timeout D       HTTP timeout (default 15s)
+  -title NAME      card title (claude: Claude, codex: Codex, antigravity: Antigravity)
+  -symbol NAME     SF Symbol for the card (claude: staroflife, codex: bolt, antigravity: sparkles)
+  -timeout D       HTTP or CLI timeout (default 15s)
 
 run only:
-  -raw             print the raw API response and exit
+  -raw             print the raw usage response and exit
   -stdout          print the card instead of writing -out
 
 install only:

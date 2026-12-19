@@ -1,0 +1,237 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Trimmed from agy v1.6.1 on 2026-12-19. This plan returned only a
+// weekly bucket, so a missing 5h window must not hide the remaining quota.
+const agyWeekly = `{
+  "status":"SUCCESS",
+  "command":{"name":"usage","data":{"groups":[
+    {"name":"Gemini Models","buckets":[
+      {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.26937440037727356,"reset_time":"2026-12-26T07:40:38Z"}
+    ]}
+  ]}}
+}`
+
+// The CLI can return weekly first, and the third-party group can have less
+// remaining than Gemini. Neither should change the default menu bar selection.
+func TestAntigravityWindows(t *testing.T) {
+	const sample = `{"command":{"name":"usage","data":{"groups":[
+	  {"name":"Claude and GPT models","buckets":[
+	    {"id":"3p-weekly","window":"weekly","remaining_fraction":0.1},
+	    {"id":"3p-5h","window":"5h","remaining_fraction":0}
+	  ]},
+	  {"name":"Gemini Models","buckets":[
+	    {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.42},
+	    {"id":"gemini-5h","window":"5h","remaining_fraction":0.92,"reset_time":18000},
+	    {"window":"daily","remaining_count":3},
+	    {"window":"5h","remaining_fraction":"bad"},
+	    {"window":"weekly","remaining_fraction":1.2}
+	  ]}
+	]}}}`
+	var u agyUsage
+	if err := json.Unmarshal([]byte(sample), &u); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := u.rows()
+	if err != nil || len(rows) != 4 {
+		t.Fatalf("rows = %+v, %v", rows, err)
+	}
+	for i, want := range []string{"Gemini 5h", "Gemini 7d", "Claude/GPT 5h", "Claude/GPT 7d"} {
+		if rows[i].label != want {
+			t.Errorf("row %d = %q, want %q", i, rows[i].label, want)
+		}
+	}
+	for bar, want := range map[string]string{"5h": "92%", "7d": "42%", "min": "0%"} {
+		c := buildWindowCard(rows, options{bar: bar}, time.Unix(0, 0))
+		if c.MetricsBarValue != want || c.Metrics[0].FormattedValue != "92% left · 5h00m" || c.Metrics[2].FormattedValue != "0% left" {
+			t.Errorf("bar %s: %+v", bar, c)
+		}
+	}
+}
+
+// Re-exec this test binary as agy to exercise real argument passing, timeouts
+// and exit codes without a shell, a live account or the user's installed CLI.
+func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == "agy" && os.Getenv("NINELIVES_TEST_AGY") != "" {
+		if !slices.Equal(os.Args[1:], []string{"usage", "--json"}) {
+			os.Exit(2)
+		}
+		switch mode := os.Getenv("NINELIVES_TEST_AGY"); mode {
+		case "timeout":
+			time.Sleep(5 * time.Second)
+		case "limited":
+			fmt.Fprintln(os.Stderr, "HTTP 429 private-diagnostic")
+			os.Exit(1)
+		case "failed":
+			fmt.Print(`{"status":"ERROR","response":"private-diagnostic"}`)
+		default:
+			fmt.Print(mode)
+		}
+		return
+	}
+	os.Exit(m.Run())
+}
+
+func fakeAgy(t *testing.T) options {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "")
+	t.Setenv("NINELIVES_TEST_AGY", agyWeekly)
+	bin := filepath.Join(home, ".gemini", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, filepath.Join(bin, "agy")); err != nil {
+		t.Fatal(err)
+	}
+	var o options
+	o.bind(flag.NewFlagSet("test", flag.ContinueOnError), "run", "antigravity")
+	return o
+}
+
+// Exercise the launchd PATH fallback and verify a single weekly window
+// drives both the default bar and -lives.
+func TestAntigravityWeeklyOnly(t *testing.T) {
+	o := fakeAgy(t)
+	for _, lives := range []bool{false, true} {
+		o.lives = lives
+		got, skip, err := encodeCard(o)
+		if err != nil || skip != nil {
+			t.Fatalf("skip=%v err=%v", skip, err)
+		}
+		var c card
+		if err := json.Unmarshal(got, &c); err != nil {
+			t.Fatal(err)
+		}
+		want := "27%"
+		if lives {
+			want = "3/9"
+		}
+		if c.Title != "Antigravity" || c.Symbol != "sparkles" || c.MetricsBarValue != want || len(c.Metrics) != 1 || c.Metrics[0].Title != "Gemini 7d" || !strings.HasPrefix(c.Metrics[0].FormattedValue, want+" left · ") {
+			t.Errorf("weekly card = %s", got)
+		}
+	}
+}
+
+// If only third-party limits survive, a Gemini selection must not silently
+// show their quota. The explicit minimum still includes them.
+func TestAntigravityThirdPartyOnly(t *testing.T) {
+	o := fakeAgy(t)
+	sample := strings.NewReplacer("Gemini Models", "Claude and GPT models", "gemini-weekly", "3p-weekly").Replace(agyWeekly)
+	t.Setenv("NINELIVES_TEST_AGY", sample)
+	for bar, want := range map[string]string{"5h": "—", "7d": "—", "min": "27%"} {
+		o.bar = bar
+		got, skip, err := encodeCard(o)
+		if err != nil || skip != nil {
+			t.Fatalf("skip=%v err=%v", skip, err)
+		}
+		var c card
+		if err := json.Unmarshal(got, &c); err != nil || c.MetricsBarValue != want {
+			t.Errorf("bar %s: %s, %v", bar, got, err)
+		}
+	}
+}
+
+// A bad response must not replace the previous card or leak a CLI diagnostic.
+// Backoff skips the executable entirely and expires independently of Claude.
+func TestAntigravityFailureAndRecovery(t *testing.T) {
+	o := fakeAgy(t)
+	if err := writeAtomic(o.out, []byte("previous")); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"failed", "broken JSON", `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}`, "limited"} {
+		t.Setenv("NINELIVES_TEST_AGY", mode)
+		if err := runOnce(o); err == nil || strings.Contains(err.Error(), "private-diagnostic") {
+			t.Fatalf("mode %s: %v", mode, err)
+		}
+		if mode == "failed" {
+			if skip, err := writeMetrics(o); skip == nil || err != nil {
+				t.Fatalf("repeated error: skip=%v err=%v", skip, err)
+			}
+			probe := o
+			probe.stdout = true
+			if _, _, err := encodeCard(probe); err == nil {
+				t.Error("interactive probe hid the repeated failure")
+			}
+		}
+	}
+	st := loadState(o)
+	if _, waiting := st.waiting(time.Now()); !waiting || st.Strikes != 1 || strings.Contains(st.AntigravityNote, "private-diagnostic") {
+		t.Fatalf("429 state = %+v", st)
+	}
+	t.Setenv("NINELIVES_TEST_AGY", agyWeekly)
+	if skip, err := writeMetrics(o); skip == nil || err != nil {
+		t.Fatalf("backoff: skip=%v err=%v", skip, err)
+	}
+	if b, err := os.ReadFile(o.out); err != nil || string(b) != "previous" {
+		t.Fatalf("last good card lost: %s %v", b, err)
+	}
+	st.BackoffUntil = time.Now().Add(-time.Second)
+	saveState(o, st)
+	if skip, err := writeMetrics(o); skip != nil || err != nil {
+		t.Fatalf("recovery: skip=%v err=%v", skip, err)
+	}
+	if st := loadState(o); st.Strikes != 0 || !st.BackoffUntil.IsZero() || st.AntigravityNote != "" {
+		t.Fatalf("stale state after recovery: %+v", st)
+	}
+}
+
+// A missing CLI should give setup instructions even without a shell PATH.
+func TestAntigravityMissingCLI(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", "")
+	if _, err := findAgy(); err == nil || !strings.Contains(err.Error(), "install Antigravity CLI") {
+		t.Fatalf("missing CLI = %v", err)
+	}
+}
+
+func TestAntigravityTimeout(t *testing.T) {
+	fakeAgy(t)
+	t.Setenv("NINELIVES_TEST_AGY", "timeout")
+	if _, err := fetchAntigravity(50 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("timeout = %v", err)
+	}
+}
+
+// A scheduled refresh must replay the prefix even with a custom output path.
+func TestAntigravityProvider(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, sub := range []string{"run", "install", "status", "uninstall"} {
+		args := []string{"antigravity"}
+		if sub != "run" {
+			args = append(args, sub)
+		}
+		prov, got, _ := splitCommand(args)
+		if prov != "antigravity" || got != sub {
+			t.Errorf("splitCommand(%v) = %s %s", args, prov, got)
+		}
+	}
+	var o options
+	o.bind(flag.NewFlagSet("test", flag.ContinueOnError), "install", "antigravity")
+	if o.out != filepath.Join(homeDir(), ".config", "runcat-neo-metrics", "antigravity.json") || filepath.Base(plistPath(o)) != "io.local.ninelives.antigravity.plist" || filepath.Base(logPath(o)) != "ninelives-antigravity.log" {
+		t.Fatalf("paths: %s %s %s", o.out, plistPath(o), logPath(o))
+	}
+	o.out = filepath.Join(homeDir(), "custom.json")
+	if statePath(o) != filepath.Join(homeDir(), ".ninelives-antigravity-state.json") {
+		t.Errorf("state = %s", statePath(o))
+	}
+	if args := agentCommand(o, "/bin/ninelives", []string{"-lives=true"}); !slices.Equal(args, []string{"/bin/ninelives", "antigravity", "-out", o.out, "-lives=true"}) {
+		t.Errorf("agent command = %v", args)
+	}
+}
