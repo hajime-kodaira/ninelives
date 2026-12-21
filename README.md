@@ -81,7 +81,7 @@ RunCat Neo の「設定 → メトリクス → カスタムメトリクス → 
 
 - **カード**には、CLI が残りの割合を返した枠だけを表示します。回数だけの枠と AI クレジットは表示しません。リセット時刻がない行は残量だけを表示します。
 - **メニューバー**は Gemini の 5 時間枠が既定です。`-bar 7d` で週間枠を選べます。選んだ枠自体が応答にない場合だけ、もう一方の枠を使います。選んだ枠の残量が不明な場合や Gemini の両枠がない場合は `—` を表示します。明示的なゼロは `0%` です。`-bar min` は Claude/GPT を含め、残量が分かる行の最小値です。`-lives` も使えます。
-- **自動更新**には専用のエージェント `io.local.ninelives.antigravity` を使います。`agy` は PATH、`~/.gemini/bin/agy`、`~/.local/bin/agy` の順に探します。launchd の PATH はターミナルと異なるので、自動更新だけ失敗する場合は `ninelives antigravity status` と `~/Library/Logs/ninelives-antigravity.log` を確認してください。
+- **自動更新**には専用のエージェント `io.local.ninelives.antigravity` を使います。`agy` は PATH、`~/.local/bin/agy`、`~/.gemini/bin/agy` の順に探し、`agy usage --json` に成功するものをそのまま使います。`~/.gemini/bin/agy` に古い版が残っていても、次に見つかる新しい版にフォールバックします。launchd の PATH はターミナルと異なるので、自動更新だけ失敗する場合は `ninelives antigravity status`（`last error` に試した `agy` のパスが出ます）と `~/Library/Logs/ninelives-antigravity.log` を確認してください。
 - **取得に失敗した場合**や残量の割合が分かる行が一つもない場合は、最後のカードを残します。定期実行では同じ失敗を一度だけログに記録します。`-stdout` で先にエラーを確認しても、定期実行の初回ログは残ります。`agy usage --json` で動作を確認し、認証が切れていれば `agy` でログインし直してください。CLI のエラーから 429 を検出した場合は `.ninelives-antigravity-state.json` に待機を記録し、5 分間更新を休みます。
 
 ## 必要なもの

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -63,9 +64,36 @@ func TestAntigravityWindows(t *testing.T) {
 // Re-exec this test binary as agy to exercise real argument passing, timeouts
 // and exit codes without a shell, a live account or the user's installed CLI.
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "agy" && os.Getenv("NINELIVES_TEST_AGY") != "" {
+	if filepath.Base(os.Args[0]) == "agy" && (os.Getenv("NINELIVES_TEST_AGY") != "" || os.Getenv("NINELIVES_TEST_AGY_BY_PATH") != "") {
 		if !slices.Equal(os.Args[1:], []string{"usage", "--json"}) {
 			os.Exit(2)
+		}
+		if logPath := os.Getenv("NINELIVES_TEST_AGY_LOG"); logPath != "" {
+			if f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
+				_, _ = f.WriteString(os.Args[0] + "\n")
+				_ = f.Close()
+			}
+		}
+		// Distinct copies of this binary standing in for distinct agy
+		// versions, told apart by the path they were invoked through: the
+		// ~/.gemini copy is the stale v1.5.5 from #9, which rejects
+		// `usage` and still exits 0.
+		switch os.Getenv("NINELIVES_TEST_AGY_BY_PATH") {
+		case "stale-gemini", "all-fail", "limited-gemini":
+			if strings.Contains(os.Args[0], "/.gemini/") {
+				if os.Getenv("NINELIVES_TEST_AGY_BY_PATH") == "limited-gemini" {
+					fmt.Fprintln(os.Stderr, "HTTP 429 private-diagnostic")
+					os.Exit(1)
+				}
+				fmt.Fprintln(os.Stderr, `Error: unexpected argument "usage".`)
+				return
+			}
+			if os.Getenv("NINELIVES_TEST_AGY_BY_PATH") == "all-fail" {
+				fmt.Print(`{"status":"ERROR","response":"private-diagnostic"}`)
+				return
+			}
+			fmt.Print(agyWeekly)
+			return
 		}
 		switch mode := os.Getenv("NINELIVES_TEST_AGY"); mode {
 		case "timeout":
@@ -103,6 +131,82 @@ func fakeAgy(t *testing.T) options {
 	var o options
 	o.bind(flag.NewFlagSet("test", flag.ContinueOnError), "run", "antigravity")
 	return o
+}
+
+// Both home locations, the ~/.gemini copy stale as in #9.
+func fakeAgyBoth(t *testing.T) (o options, gemini, local string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "")
+	t.Setenv("NINELIVES_TEST_AGY_BY_PATH", "stale-gemini")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{".gemini", ".local"} {
+		bin := filepath.Join(home, dir, "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(bin, "agy")
+		if err := os.Symlink(self, path); err != nil {
+			t.Fatal(err)
+		}
+		if dir == ".gemini" {
+			gemini = path
+		} else {
+			local = path
+		}
+	}
+	o.bind(flag.NewFlagSet("test", flag.ContinueOnError), "run", "antigravity")
+	return o, gemini, local
+}
+
+// A stale ~/.gemini/bin/agy that exits 0 on `usage` must not hide the
+// working ~/.local/bin/agy, even when PATH finds the stale copy first.
+func TestAntigravityFallsBackPastStaleAgy(t *testing.T) {
+	o, gemini, _ := fakeAgyBoth(t)
+	t.Setenv("PATH", filepath.Dir(gemini))
+	got, skip, err := encodeCard(o)
+	if err != nil || skip != nil {
+		t.Fatalf("skip=%v err=%v", skip, err)
+	}
+	var c card
+	if err := json.Unmarshal(got, &c); err != nil || c.MetricsBarValue != "27%" {
+		t.Fatalf("card = %s, %v", got, err)
+	}
+}
+
+// When every candidate fails, the error names each path actually tried (so
+// `status` last error shows which agy ran) without leaking CLI output.
+func TestAntigravityAllCandidatesFailNamesTriedPaths(t *testing.T) {
+	_, gemini, local := fakeAgyBoth(t)
+	t.Setenv("NINELIVES_TEST_AGY_BY_PATH", "all-fail")
+	if _, err := fetchAntigravity(5 * time.Second); err == nil ||
+		!strings.Contains(err.Error(), gemini) || !strings.Contains(err.Error(), local) ||
+		strings.Contains(err.Error(), "private-diagnostic") {
+		t.Fatalf("all-fail error = %v", err)
+	}
+}
+
+// A 429 is the account's limit, not a stale binary: the next candidate
+// must not be invoked for a second request against the same limit.
+func TestAntigravityRateLimitDoesNotTryNextCandidate(t *testing.T) {
+	_, gemini, _ := fakeAgyBoth(t)
+	t.Setenv("NINELIVES_TEST_AGY_BY_PATH", "limited-gemini")
+	t.Setenv("PATH", filepath.Dir(gemini))
+	logPath := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("NINELIVES_TEST_AGY_LOG", logPath)
+	_, err := fetchAntigravity(5 * time.Second)
+	var rl *rateLimitError
+	if !errors.As(err, &rl) {
+		t.Fatalf("rate limit = %v", err)
+	}
+	calls, readErr := os.ReadFile(logPath)
+	if readErr != nil || !strings.Contains(string(calls), gemini) || strings.Count(string(calls), "\n") != 1 {
+		t.Fatalf("calls = %q, %v", calls, readErr)
+	}
 }
 
 // Exercise the launchd PATH fallback and verify a single weekly window
@@ -260,7 +364,10 @@ func TestAntigravityFailureAndRecovery(t *testing.T) {
 func TestAntigravityMissingCLI(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", "")
-	if _, err := findAgy(); err == nil || !strings.Contains(err.Error(), "install Antigravity CLI") {
+	if got := agyCandidates(); len(got) != 0 {
+		t.Fatalf("candidates = %v", got)
+	}
+	if _, err := fetchAntigravity(time.Second); err == nil || !strings.Contains(err.Error(), "install Antigravity CLI") {
 		t.Fatalf("missing CLI = %v", err)
 	}
 }
