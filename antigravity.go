@@ -14,19 +14,42 @@ import (
 	"time"
 )
 
-// launchd doesn't inherit the interactive shell's PATH. Both locations have
-// shipped with the CLI, including ~/.gemini/bin/agy in v1.6.1.
-func findAgy() (string, error) {
-	for _, name := range []string{
-		"agy",
-		filepath.Join(homeDir(), ".gemini", "bin", "agy"),
-		filepath.Join(homeDir(), ".local", "bin", "agy"),
-	} {
-		if path, err := exec.LookPath(name); err == nil {
-			return path, nil
+// launchd doesn't inherit the interactive shell's PATH. Both home locations
+// have shipped with the CLI, including ~/.gemini/bin/agy in v1.6.1, but an
+// old ~/.gemini/bin/agy can linger beside a newer ~/.local/bin/agy. List
+// every existing candidate instead of committing to the first one:
+// fetchAntigravity runs each until one answers `usage`, so a stale copy
+// (which exits 0 on the unknown `usage` argument) cannot hide the working
+// one. PATH wins first: a shell that put a directory first chose it.
+func agyCandidates() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(name string) {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			return
 		}
+		// A PATH entry and a home path can spell the same file identically,
+		// and one can be a symlink to the other. Resolve the file, not just
+		// its spelling, or the same binary would run twice and the error
+		// would list two paths as if they were separate installs.
+		key := path
+		if abs, err := filepath.Abs(key); err == nil {
+			key = abs
+			if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+				key = resolved
+			}
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, path)
 	}
-	return "", errors.New("agy not found: install Antigravity CLI v1.5.28 or later and sign in with `agy`")
+	add("agy")
+	add(filepath.Join(homeDir(), ".local", "bin", "agy"))
+	add(filepath.Join(homeDir(), ".gemini", "bin", "agy"))
+	return out
 }
 
 type agyUsage struct {
@@ -46,33 +69,52 @@ type agyUsage struct {
 var agyRateLimited = regexp.MustCompile(`(?i)\b429\b|too many requests`)
 
 func fetchAntigravity(timeout time.Duration) (*agyUsage, error) {
-	path, err := findAgy()
-	if err != nil {
-		return nil, err
+	candidates := agyCandidates()
+	if len(candidates) == 0 {
+		return nil, errors.New("agy not found: install Antigravity CLI v1.5.28 or later and sign in with `agy`")
 	}
+	// One deadline for every candidate: a hanging stale copy must not
+	// multiply the timeout, and once it expires there is no time for the
+	// next candidate either.
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, path, "usage", "--json")
-	cmd.WaitDelay = time.Second
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	body, err := cmd.Output()
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("agy usage timed out after %s: check `agy usage` or increase -timeout", timeout)
-	}
-	// Do not echo CLI diagnostics or failed command payloads, even with -raw.
-	result := &agyUsage{raw: body}
-	parsed := json.Unmarshal(body, result) == nil
-	if err != nil || !parsed || result.Status != "SUCCESS" || result.Command.Name != "usage" {
+	var tried []string
+	// Only say the output was invalid JSON when every candidate said so:
+	// a working candidate that failed for another reason (say, a lapsed
+	// sign-in) must keep its sign-in guidance instead of being masked by
+	// a stale copy that prints nothing.
+	allInvalidJSON := true
+	for _, path := range candidates {
+		cmd := exec.CommandContext(ctx, path, "usage", "--json")
+		cmd.WaitDelay = time.Second
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		body, err := cmd.Output()
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("agy usage timed out after %s: check `agy usage` or increase -timeout", timeout)
+		}
+		// Do not echo CLI diagnostics or failed command payloads, even with -raw.
+		result := &agyUsage{raw: body}
+		parsed := json.Unmarshal(body, result) == nil
+		if err == nil && parsed && result.Status == "SUCCESS" && result.Command.Name == "usage" {
+			return result, nil
+		}
+		// A 429 is the account's limit, not this binary's fault: another
+		// copy would hit the same limit, so stop and record the backoff
+		// instead of spending a second request on it.
 		if agyRateLimited.Match(stderr.Bytes()) || agyRateLimited.MatchString(result.Response) || (!parsed && agyRateLimited.Match(body)) {
 			return nil, &rateLimitError{RetryAfter: defaultRetryAfter}
 		}
-		if err == nil && !parsed {
-			return nil, errors.New("invalid JSON from Antigravity: check `agy usage --json`")
-		}
-		return nil, errors.New("agy usage failed: sign in with `agy` and check `agy usage --json` (requires v1.5.28 or later)")
+		tried = append(tried, path)
+		allInvalidJSON = allInvalidJSON && err == nil && !parsed
 	}
-	return result, nil
+	// Name every path actually tried. This error is what `status` shows as
+	// `last error`, so an interactive shell and launchd disagreeing about
+	// which agy ran is visible instead of having to be guessed.
+	if allInvalidJSON {
+		return nil, fmt.Errorf("invalid JSON from Antigravity (tried %s): check `agy usage --json`", strings.Join(tried, ", "))
+	}
+	return nil, fmt.Errorf("agy usage failed (tried %s): sign in with `agy` and check `agy usage --json` (requires v1.5.28 or later)", strings.Join(tried, ", "))
 }
 
 type agyBucket struct {
