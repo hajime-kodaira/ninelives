@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -79,7 +80,7 @@ func TestMain(m *testing.M) {
 		// ~/.gemini copy is the stale v1.5.5 from #9, which rejects
 		// `usage` and still exits 0.
 		switch os.Getenv("NINELIVES_TEST_AGY_BY_PATH") {
-		case "stale-gemini", "all-fail", "limited-gemini":
+		case "stale-gemini", "all-fail", "limited-gemini", "all-invalid-json":
 			if strings.Contains(os.Args[0], "/.gemini/") {
 				if os.Getenv("NINELIVES_TEST_AGY_BY_PATH") == "limited-gemini" {
 					fmt.Fprintln(os.Stderr, "HTTP 429 private-diagnostic")
@@ -90,6 +91,10 @@ func TestMain(m *testing.M) {
 			}
 			if os.Getenv("NINELIVES_TEST_AGY_BY_PATH") == "all-fail" {
 				fmt.Print(`{"status":"ERROR","response":"private-diagnostic"}`)
+				return
+			}
+			if os.Getenv("NINELIVES_TEST_AGY_BY_PATH") == "all-invalid-json" {
+				// Exit 0 with no output, like the stale copy above.
 				return
 			}
 			fmt.Print(agyWeekly)
@@ -133,6 +138,28 @@ func fakeAgy(t *testing.T) options {
 	return o
 }
 
+// Copy the test binary so each home location is a distinct file: symlinks
+// to one binary would be deduplicated by EvalSymlinks, as they should be.
+func copyAgy(t *testing.T, self, path string) {
+	t.Helper()
+	src, err := os.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		t.Fatal(err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Both home locations, the ~/.gemini copy stale as in #9.
 func fakeAgyBoth(t *testing.T) (o options, gemini, local string) {
 	t.Helper()
@@ -150,9 +177,7 @@ func fakeAgyBoth(t *testing.T) (o options, gemini, local string) {
 			t.Fatal(err)
 		}
 		path := filepath.Join(bin, "agy")
-		if err := os.Symlink(self, path); err != nil {
-			t.Fatal(err)
-		}
+		copyAgy(t, self, path)
 		if dir == ".gemini" {
 			gemini = path
 		} else {
@@ -180,13 +205,57 @@ func TestAntigravityFallsBackPastStaleAgy(t *testing.T) {
 
 // When every candidate fails, the error names each path actually tried (so
 // `status` last error shows which agy ran) without leaking CLI output.
+// The failures are mixed here — one empty exit 0, one parsed ERROR — so
+// the sign-in guidance must win over "invalid JSON", which would hide it.
 func TestAntigravityAllCandidatesFailNamesTriedPaths(t *testing.T) {
 	_, gemini, local := fakeAgyBoth(t)
 	t.Setenv("NINELIVES_TEST_AGY_BY_PATH", "all-fail")
 	if _, err := fetchAntigravity(5 * time.Second); err == nil ||
 		!strings.Contains(err.Error(), gemini) || !strings.Contains(err.Error(), local) ||
+		!strings.HasPrefix(err.Error(), "agy usage failed") ||
+		strings.Contains(err.Error(), "invalid JSON") ||
 		strings.Contains(err.Error(), "private-diagnostic") {
 		t.Fatalf("all-fail error = %v", err)
+	}
+}
+
+// Only when every candidate exits 0 with no output is the failure
+// "invalid JSON"; a single such candidate must not decide the wording.
+func TestAntigravityAllInvalidJSON(t *testing.T) {
+	_, gemini, local := fakeAgyBoth(t)
+	t.Setenv("NINELIVES_TEST_AGY_BY_PATH", "all-invalid-json")
+	if _, err := fetchAntigravity(5 * time.Second); err == nil ||
+		!strings.HasPrefix(err.Error(), "invalid JSON from Antigravity") ||
+		!strings.Contains(err.Error(), gemini) || !strings.Contains(err.Error(), local) {
+		t.Fatalf("all-invalid-json error = %v", err)
+	}
+}
+
+// ~/.local/bin/agy linking to ~/.gemini/bin/agy is one binary, not two
+// candidates: running it twice and listing both paths would mislead.
+func TestAntigravityCandidatesDedupSymlink(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gemini := filepath.Join(home, ".gemini", "bin", "agy")
+	local := filepath.Join(home, ".local", "bin", "agy")
+	for _, dir := range []string{".gemini", ".local"} {
+		if err := os.MkdirAll(filepath.Join(home, dir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(self, gemini); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(gemini, local); err != nil {
+		t.Fatal(err)
+	}
+	if got := agyCandidates(); len(got) != 1 {
+		t.Fatalf("candidates = %v, want one", got)
 	}
 }
 

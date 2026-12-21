@@ -29,11 +29,16 @@ func agyCandidates() []string {
 		if err != nil {
 			return
 		}
-		// A PATH entry and a home path can spell the same file identically.
-		// Try it once: a second identical attempt would only repeat it.
+		// A PATH entry and a home path can spell the same file identically,
+		// and one can be a symlink to the other. Resolve the file, not just
+		// its spelling, or the same binary would run twice and the error
+		// would list two paths as if they were separate installs.
 		key := path
 		if abs, err := filepath.Abs(key); err == nil {
 			key = abs
+			if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+				key = resolved
+			}
 		}
 		if seen[key] {
 			return
@@ -74,7 +79,11 @@ func fetchAntigravity(timeout time.Duration) (*agyUsage, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var tried []string
-	lastInvalidJSON := false
+	// Only say the output was invalid JSON when every candidate said so:
+	// a working candidate that failed for another reason (say, a lapsed
+	// sign-in) must keep its sign-in guidance instead of being masked by
+	// a stale copy that prints nothing.
+	allInvalidJSON := true
 	for _, path := range candidates {
 		cmd := exec.CommandContext(ctx, path, "usage", "--json")
 		cmd.WaitDelay = time.Second
@@ -97,12 +106,12 @@ func fetchAntigravity(timeout time.Duration) (*agyUsage, error) {
 			return nil, &rateLimitError{RetryAfter: defaultRetryAfter}
 		}
 		tried = append(tried, path)
-		lastInvalidJSON = err == nil && !parsed
+		allInvalidJSON = allInvalidJSON && err == nil && !parsed
 	}
 	// Name every path actually tried. This error is what `status` shows as
 	// `last error`, so an interactive shell and launchd disagreeing about
 	// which agy ran is visible instead of having to be guessed.
-	if lastInvalidJSON {
+	if allInvalidJSON {
 		return nil, fmt.Errorf("invalid JSON from Antigravity (tried %s): check `agy usage --json`", strings.Join(tried, ", "))
 	}
 	return nil, fmt.Errorf("agy usage failed (tried %s): sign in with `agy` and check `agy usage --json` (requires v1.5.28 or later)", strings.Join(tried, ", "))
